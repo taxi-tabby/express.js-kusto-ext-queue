@@ -3,7 +3,7 @@ import { DAY } from '../duration';
 import type { Log } from '../log';
 import { GROUP } from '../runner';
 import type { ActiveJob, StepResults, Verdict } from '../runner';
-import { storableText } from '../thrown';
+import { messageOf, storableText } from '../thrown';
 import type { QueueCounts, TaskState, TaskStatus } from '../types';
 import { hasExpired, STEP_OF_MORE, storedId } from './broker';
 import type { Broker, JobRef, NewJob, Working } from './broker';
@@ -237,11 +237,11 @@ export class MemoryBroker implements Broker {
                 entry.result = JSON.stringify(verdict.result);
                 return this.end(entry, 'success');
             case 'failure':
-                entry.error = storableText(verdict.error.message);
+                entry.error = storableText(messageOf(verdict.error));
                 entry.reason = entry.job.name === GROUP ? entry.error : `${entry.job.name}: ${entry.error}`;
                 return this.end(entry, 'failure');
             case 'retry':
-                entry.error = storableText(verdict.error.message);
+                entry.error = storableText(messageOf(verdict.error));
                 return this.enqueue(entry, verdict.delayMs);
             case 'back':
                 entry.attempts--;

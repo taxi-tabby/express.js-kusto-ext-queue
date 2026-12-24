@@ -3,6 +3,7 @@ import { readDuration } from './duration';
 import { BrokerError, ResultError } from './errors';
 import { TIMING } from './timing';
 import type { Duration, TaskResult, TaskStatus } from './types';
+import { pause, within } from './wait';
 
 /** Only its id is visible, so it can be logged and sent as JSON. */
 export class Result<R> implements TaskResult<R> {
@@ -39,7 +40,7 @@ export class Result<R> implements TaskResult<R> {
             if (status?.state === 'failure') throw new ResultError(`${title} failed: ${status.error}`, 'failure', this.id);
             const leftMs = end - performance.now();
             if (leftMs <= 0) throw unreachable ?? new ResultError(`${title} has not ended after ${timeoutMs}ms`, 'timeout', this.id);
-            await new Promise((resolve) => setTimeout(resolve, Math.min(pauseMs, leftMs)));
+            await pause(Math.min(pauseMs, leftMs));
         }
     }
 
@@ -50,12 +51,4 @@ export class Result<R> implements TaskResult<R> {
     async forget(): Promise<boolean> {
         return this.#app().remove(this.#name, this.id, 'ended');
     }
-}
-
-/** The answer, or `undefined` if it takes longer than `ms`. */
-export function within<T>(ms: number, answer: Promise<T>): Promise<T | undefined> {
-    return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => resolve(undefined), Math.max(0, ms));
-        answer.then(resolve, reject).finally(() => clearTimeout(timer));
-    });
 }

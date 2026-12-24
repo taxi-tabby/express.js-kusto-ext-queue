@@ -49,6 +49,11 @@ export function briefly(value: unknown): string {
     return inspect(value, { depth: -1 });
 }
 
+/** What an error says. Node leaves the message empty if a host has two addresses and neither of them accepts a connection. */
+export function messageOf(error: Error): string {
+    return error.message || (error as NodeJS.ErrnoException).code || error.name;
+}
+
 /** Enough to understand it. A message can hold the whole page that a server answered with. */
 const MAX_TEXT = 2000;
 

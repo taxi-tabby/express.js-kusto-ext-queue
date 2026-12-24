@@ -6,6 +6,8 @@ const MINUTE = 60 * SECOND;
 export const TIMING = {
     /** What one call to the broker may take in all, so that no request hangs. */
     callMs: 5 * SECOND,
+    /** A connection on which an answer takes longer than this is dropped. Workers wait up to 10 seconds for a task. */
+    silenceMs: 15 * SECOND,
     /** How long a worker that no longer answers keeps its tasks, and how often the others look for such tasks. */
     lockMs: 30 * SECOND,
     stalledCheckMs: 15 * SECOND,

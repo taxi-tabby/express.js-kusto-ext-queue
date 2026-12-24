@@ -141,3 +141,22 @@ describe('broker and worker', () => {
         expect(printed(log)).not.toContain('hunter2');
     });
 });
+
+describe('applyAsync', () => {
+    test.each<[string, object, RegExp]>([
+        ['both', { countdown: '1s', eta: new Date() }, /set `countdown` or `eta`, not both/],
+        ['a countdown in seconds', { countdown: 10 }, /countdown 10 would be milliseconds; write '10s' or '10ms'/],
+        ['a negative countdown', { countdown: -1 }, /countdown must be a duration/],
+        ['an eta that is not a Date', { eta: '2026-12-31' }, /eta must be a valid Date, got '2026-12-31'/],
+        ['an invalid Date', { eta: new Date('x') }, /eta must be a valid Date/],
+        ['more than ten years', { countdown: '4000d' }, /at most 10 years/],
+        ['an empty id', { id: '' }, /id must be text of 1 to 200 characters, got ''/],
+        ['a number as the id', { id: 42 }, /id must be text of 1 to 200 characters, got 42/],
+        ['an endless id', { id: 'x'.repeat(201) }, /id must be text of 1 to 200 characters/],
+        ['half an emoji as the id', { id: '👍'.slice(0, 1) }, /id contains half of a character/],
+    ])('refuses %s', async (_what, options, message) => {
+        const note = task();
+        queue({ tasks: [note], broker: 'memory' });
+        await expect(note.applyAsync(1, options)).rejects.toThrow(message);
+    });
+});

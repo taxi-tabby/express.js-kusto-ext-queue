@@ -1,0 +1,240 @@
+import type { Job, Worker, WorkerOptions } from 'bullmq';
+import type { Settings } from '../definition';
+import type { Log } from '../log';
+import { GROUP } from '../runner';
+import type { ActiveJob, StepResults, Verdict } from '../runner';
+import { messageOf, storableText, toError } from '../thrown';
+import { TIMING } from '../timing';
+import { pause, within } from '../wait';
+import { NOT_RUN, userId } from './broker';
+import type { Working } from './broker';
+import type { Marks, Opened } from './bullmq';
+import { loadBullMQ } from './drivers';
+import type { Health, Link } from './link';
+
+/** How often a task may take its process with it. */
+const MAX_DEATHS = 3;
+export const DIED = `given up: the process that ran it died or lost the broker ${MAX_DEATHS + 1} times`;
+
+/** A dashboard shows them. */
+const KEPT_STACKS = 10;
+const MAX_STACK = 5000;
+
+interface Parts {
+    /** The queues to work on, with their names in the broker. */
+    readonly names: ReadonlyMap<string, string>;
+    readonly link: Link;
+    readonly open: () => Promise<Opened>;
+    readonly settings: Settings;
+    readonly health: Health;
+    readonly log: Log;
+    readonly run: (job: ActiveJob) => Promise<Verdict>;
+}
+
+/** One BullMQ worker for each queue. Translates between them and the runner. */
+export class BullWorking implements Working {
+    private readonly loops: Promise<void>[];
+    private readonly workers = new Set<Worker>();
+    /** Tasks that are running, or whose end is being recorded. */
+    private busy = 0;
+    private idleAgain: (() => void)[] = [];
+    private halted = false;
+    private readonly halting: Promise<void>;
+    private sayHalt!: () => void;
+    private closed = false;
+
+    constructor(private readonly parts: Parts) {
+        this.halting = new Promise((resolve) => (this.sayHalt = resolve));
+        this.loops = [...parts.names.keys()].map((queue) => this.keepWorking(queue));
+    }
+
+    /**
+     * Not `worker.close()`: from then on BullMQ no longer repeats what it could not record, and a task that
+     * has ended while the connection broke would be marked as failed.
+     */
+    halt(): void {
+        this.halted = true;
+        this.sayHalt();
+        for (const worker of this.workers) worker.pause().catch(() => undefined); // waits for the running tasks
+    }
+
+    idle(): Promise<void> {
+        return new Promise((resolve) => (this.busy === 0 ? resolve() : this.idleAgain.push(resolve)));
+    }
+
+    /** By force, so that nothing is recorded any more: what has not been handed back by now is run again when its lock has expired. */
+    async close(): Promise<void> {
+        await within(TIMING.closeMs, Promise.all(this.loops)); // a task can still be on its way, and is handed back
+        this.closed = true;
+        for (const worker of this.workers) worker.close(true).catch(() => undefined);
+        this.parts.link.closeWorking();
+    }
+
+    /** A worker that has no connection when it is made never recovers, so another one is made. */
+    private async keepWorking(queue: string): Promise<void> {
+        const { health, open } = this.parts;
+        while (!this.halted) {
+            await Promise.race([open(), this.halting]);
+            if (this.halted) return;
+            const worker = this.createWorker(queue);
+            this.workers.add(worker);
+            try {
+                await Promise.race([worker.waitUntilReady(), this.halting]);
+                if (this.halted) return;
+                await worker.run(); // until `halt()`
+            } catch (error) {
+                health.bad(toError(error));
+            }
+            if (this.halted) return;
+            this.workers.delete(worker);
+            worker.close(true).catch(() => undefined);
+            await pause(TIMING.recordAgainMs);
+        }
+    }
+
+    private createWorker(queue: string): Worker {
+        const { names, link, settings, health, log } = this.parts;
+        const { concurrency, rateLimit } = settings.queues.get(queue)!;
+        const { completedMs, failedMs } = settings.keep;
+        const options: Omit<WorkerOptions, 'connection'> = {
+            autorun: false,
+            concurrency,
+            ...(rateLimit && { limiter: { max: rateLimit.max, duration: rateLimit.perMs } }),
+            lockDuration: TIMING.lockMs,
+            stalledInterval: TIMING.stalledCheckMs,
+            maxStalledCount: MAX_DEATHS,
+            runRetryDelay: TIMING.recordAgainMs,
+            removeOnComplete: { age: Math.ceil(completedMs / 1000) },
+            removeOnFail: { age: Math.ceil(failedMs / 1000) },
+        };
+        const { Worker } = loadBullMQ();
+        const name = names.get(queue)!;
+        const worker = new Worker(name, (job: Job, token?: string) => this.process(job, token!), { ...options, ...link.working }, link.backend) as Worker;
+
+        const { processJob } = worker;
+        worker.processJob = async (job, ...rest) => {
+            this.busy++;
+            try {
+                if (job.deferredFailure) await this.explain(job);
+                return await processJob.call(worker, job, ...rest);
+            } finally {
+                if (--this.busy === 0) for (const resolve of this.idleAgain.splice(0)) resolve();
+            }
+        };
+        worker.on('completed', () => health.good());
+        worker.on('failed', () => health.good());
+        worker.on('stalled', (id) => {
+            log.write('Warn', `${titleOf(id)}: the process that ran it died or lost the broker, so another one takes it over`);
+        });
+        worker.on('error', (error) => {
+            if (link.failureOf(error) !== 'refused') return health.bad(error);
+            log.sometimes('Warn', `error of ${queue}`, 30_000, `queue "${queue}": ${messageOf(error)}`);
+        });
+        return worker;
+    }
+
+    /** Runs a task and passes on the verdict. BullMQ records what this returns or throws. */
+    private async process(job: Job, token: string): Promise<unknown> {
+        const { DelayedError, UnrecoverableError, WaitingError } = loadBullMQ();
+        const verdict = await this.parts.run(this.toActive(job));
+        switch (verdict.kind) {
+            case 'success':
+                return verdict.result;
+            case 'failure':
+                throw this.asStored(new UnrecoverableError(), job, verdict.error);
+            case 'retry':
+                // The worker decides, not whoever has added the task. BullMQ reads this after the error, and does not store it.
+                job.opts.attempts = job.attemptsMade + 2;
+                job.opts.backoff = { type: 'fixed', delay: verdict.delayMs };
+                throw this.asStored(new Error(), job, verdict.error);
+            case 'back':
+                await this.move(job, () => job.moveToWait(token));
+                await this.move(job, () => job.changePriority({ priority: 0, lifo: true })); // PostgreSQL puts it at the end
+                throw new WaitingError();
+            case 'later':
+                await this.move(job, () => job.moveToDelayed(Date.now() + verdict.delayMs, token));
+                throw new DelayedError();
+        }
+    }
+
+    private toActive(job: Job): ActiveJob {
+        const { noData, first } = (job.opts as { kusto?: Marks }).kusto ?? {};
+        return {
+            id: userId(job.name, job.id!),
+            name: job.name,
+            data: noData ? null : job.data,
+            attempt: job.attemptsMade + 1,
+            putOff: Math.max(0, job.attemptsStarted - job.attemptsMade - job.stalledCounter - 1),
+            interrupted: job.stalledCounter > 0,
+            results: async () => (first ? { values: {}, failures: {} } : this.untilAnswered(() => resultsBefore(job))),
+            saveProgress: (value) => job.updateProgress(value as object),
+        };
+    }
+
+    /** With a text that every broker can store, and without a name that means something to BullMQ. */
+    private asStored(error: Error, job: Job, reason: Error): Error {
+        job.opts.stackTraceLimit = KEPT_STACKS;
+        error.message = storableText(messageOf(reason));
+        error.stack = storableText(reason.stack ?? '', MAX_STACK);
+        return error;
+    }
+
+    /** An error here must not reach BullMQ, which would mark the task as failed. It is run again when its lock has expired. */
+    private async move(job: Job, call: () => Promise<unknown>): Promise<void> {
+        try {
+            await this.untilAnswered(call);
+        } catch (error) {
+            this.parts.log.write('Debug', `${titleOf(job.id!)}: could not be handed back`, toError(error));
+        }
+    }
+
+    private async untilAnswered<T>(ask: () => Promise<T>): Promise<T> {
+        for (;;) {
+            try {
+                return await ask();
+            } catch (error) {
+                if (this.closed || this.parts.link.failureOf(error) === 'refused') throw error;
+                await pause(TIMING.recordAgainMs);
+            }
+        }
+    }
+
+    /** BullMQ fails this task without running it, and only says which step before it has failed. */
+    private async explain(job: Job): Promise<void> {
+        const { open, log } = this.parts;
+        const [, name, id] = /^child (?:bull:)?([^:]+):(.+) failed$/.exec(job.deferredFailure) ?? [];
+        if (id === undefined) {
+            job.deferredFailure = DIED;
+            return log.write('Error', `${titleOf(job.id!)}: ${DIED}`);
+        }
+        const { queues } = await open();
+        const queue = [...queues.values()].find((queue) => queue.name === name);
+        const step = await this.untilAnswered(async () => queue?.getJob(id)).catch(() => undefined);
+        job.deferredFailure = NOT_RUN + (step ? firstReason(step.name, step.failedReason) : nameOf(id));
+        log.write('Warn', `${titleOf(job.id!)}: ${job.deferredFailure}`);
+    }
+}
+
+async function resultsBefore(job: Job): Promise<StepResults> {
+    const values = Object.entries(await job.getChildrenValues());
+    const failures = job.name === GROUP ? Object.entries(await job.getIgnoredChildrenFailures()) : [];
+    return {
+        values: Object.fromEntries(values.map(([key, value]) => [slotOf(key), value])),
+        failures: Object.fromEntries(failures.map(([key, reason]) => [slotOf(key), firstReason(nameOf(key), reason)])),
+    };
+}
+
+/** Which task failed first, and why. */
+function firstReason(name: string, reason: string): string {
+    if (reason.startsWith(NOT_RUN)) return reason.slice(NOT_RUN.length);
+    return name === GROUP ? reason : `${name}: ${reason}`;
+}
+
+/** The key of a step is its queue, a colon and its id. The id is the name of the task, a slash, the id of the whole and `.p` or `.0`, `.1`, … */
+const slotOf = (key: string): string => key.slice(key.lastIndexOf('.') + 1);
+const nameOf = (key: string): string => key.slice(key.lastIndexOf(':') + 1).split('/')[0];
+
+function titleOf(stored: string): string {
+    const name = nameOf(stored);
+    return `${name} (${userId(name, stored)})`;
+}

@@ -34,6 +34,14 @@ export function tasks(broker: TestBroker): void {
             expect(received).toEqual([undefined]);
         });
 
+        test('every kind of value arrives as it is, and comes back as it is', async () => {
+            const echo = named('echo', (data) => data);
+            start([echo]);
+            for (const value of [{}, [], '', 'text', 0, -1.5, false, true, [null], { a: null }, '한글 👍 "\\\n']) {
+                await expect((await echo.delay(value)).get(patience)).resolves.toEqual(value);
+            }
+        });
+
         test('takes the data as it is at that moment', async () => {
             const echo = named('echo', (data) => data);
             const { extension } = open([echo]);
@@ -88,23 +96,6 @@ export function tasks(broker: TestBroker): void {
                 expect(lateMs[name]).toBeGreaterThanOrEqual(-20); // the clock of a timer is not that of Date
                 expect(lateMs[name]).toBeLessThan(1000);
             }
-        });
-
-        test.each<[string, object, RegExp]>([
-            ['both', { countdown: '1s', eta: new Date() }, /set `countdown` or `eta`, not both/],
-            ['a countdown in seconds', { countdown: 10 }, /countdown 10 would be milliseconds; write '10s' or '10ms'/],
-            ['a negative countdown', { countdown: -1 }, /countdown must be a duration/],
-            ['an eta that is not a Date', { eta: '2026-12-31' }, /eta must be a valid Date, got '2026-12-31'/],
-            ['an invalid Date', { eta: new Date('x') }, /eta must be a valid Date/],
-            ['more than ten years', { countdown: '4000d' }, /at most 10 years/],
-            ['an empty id', { id: '' }, /id must be text of 1 to 200 characters, got ''/],
-            ['a number as the id', { id: 42 }, /id must be text of 1 to 200 characters, got 42/],
-            ['an endless id', { id: 'x'.repeat(201) }, /id must be text of 1 to 200 characters/],
-            ['half an emoji as the id', { id: '👍'.slice(0, 1) }, /id contains half of a character/],
-        ])('refuses %s', async (_what, options, message) => {
-            const note = named('note', () => null);
-            open([note]);
-            await expect(note.applyAsync(1, options)).rejects.toThrow(message);
         });
 
         test('an id is added once, wherever it comes from, as long as its record is kept', async () => {
@@ -183,6 +174,15 @@ export function tasks(broker: TestBroker): void {
             expect(log.at('Error')).toHaveLength(1);
         });
 
+        test('an error without a message is known by its code', async () => {
+            const refused = Object.assign(new AggregateError([]), { code: 'ECONNREFUSED' }); // what Node makes of a host with two addresses
+            const work = named('work', () => Promise.reject(refused), { retries: 1, retryDelay: '100ms' });
+            start([work]);
+            const result = await work.delay();
+            await expect(result.get(patience)).rejects.toThrow(/failed: ECONNREFUSED$/);
+            await expect(result.status()).resolves.toMatchObject({ attempts: 2, error: 'ECONNREFUSED' });
+        });
+
         test('a reason that not every broker could store does not get in the way', async () => {
             const work = named('work', () => Promise.reject(new Error(`bad byte \0 and ${'👍'.slice(0, 1)} ${'x'.repeat(100_000)}`)));
             start([work]);
@@ -213,163 +213,6 @@ export function tasks(broker: TestBroker): void {
             finish.open();
             await expect(result.get(patience)).resolves.toBe('done');
             await expect(result.get(undefined as any)).rejects.toThrow(/get\(\) needs a timeout/);
-        });
-    });
-
-    test('tries again after a failure, and shows it', async () => {
-        const attempts: number[] = [];
-        const work = named(
-            'work',
-            (_data, { attempt }) => {
-                attempts.push(attempt);
-                if (attempt < 3) throw new Error(`busy ${attempt}`);
-                return 'ok';
-            },
-            { retries: 5, retryDelay: '400ms' },
-        );
-        start([work]);
-        const result = await work.delay();
-        const between = await until(async () => {
-            const status = await result.status();
-            return status?.state === 'retry' && status;
-        });
-        expect(between).toMatchObject({ attempts: 1, error: 'busy 1', result: null, finishedAt: null });
-        await expect(result.get(patience)).resolves.toBe('ok');
-        expect(attempts).toEqual([1, 2, 3]);
-        await expect(result.status()).resolves.toMatchObject({ state: 'success', attempts: 3, error: null });
-    });
-
-    test('gives up after the last retry', async () => {
-        let ran = 0;
-        const work = named('work', () => Promise.reject(new Error(`busy ${++ran}`)), { retries: 2, retryDelay: '20ms' });
-        start([work]);
-        const result = await work.delay();
-        await expect(result.get(patience)).rejects.toThrow(/busy 3/);
-        await expect(result.status()).resolves.toMatchObject({ state: 'failure', attempts: 3 });
-        await sleep(100);
-        expect(ran).toBe(3);
-    });
-
-    describe('records', () => {
-        test('count as gone after `keep`, and the id can be used again', async () => {
-            let ran = 0;
-            const work = named('work', ({ fail }) => { ran++; if (fail) throw new Error('no'); }); // prettier-ignore
-            start([work], { keep: { completed: '1s', failed: '1s' } });
-            for (const fail of [false, true]) {
-                ran = 0;
-                const id = `daily ${fail}`;
-                await (await work.applyAsync({ fail }, { id })).get(patience).catch(() => undefined);
-                await expect(work.asyncResult(id).status()).resolves.not.toBeNull();
-                await sleep(1100);
-                await expect(work.asyncResult(id).status()).resolves.toBeNull();
-                // Many at once, because each of them has to replace the old record.
-                await Promise.all(Array.from({ length: 10 }, () => work.applyAsync({ fail }, { id })));
-                await work.asyncResult(id).get(patience).catch(() => undefined);
-                await sleep(100);
-                expect(ran).toBe(2);
-            }
-        });
-
-        test('can be removed with forget(), but only after the end', async () => {
-            const finish = gate();
-            let ran = 0;
-            const work = named('work', () => (ran++, finish.opened));
-            start([work]);
-            const result = await work.applyAsync(undefined, { id: 'x' });
-            await until(() => ran === 1);
-            await expect(result.forget()).resolves.toBe(false);
-            finish.open();
-            await result.get(patience);
-            await expect(result.forget()).resolves.toBe(true);
-            await expect(result.forget()).resolves.toBe(false);
-            await expect(result.status()).resolves.toBeNull();
-            await (await work.applyAsync(undefined, { id: 'x' })).get(patience);
-            expect(ran).toBe(2);
-        });
-    });
-
-    test('revoke() removes what has not started', async () => {
-        const finish = gate();
-        const ran: string[] = [];
-        const work = named(
-            'work',
-            async (name: string) => {
-                ran.push(name);
-                if (name === 'running') await finish.opened;
-                if (name === 'failing') throw new Error('busy');
-            },
-            { retries: 1, retryDelay: '1h' },
-        );
-        start([work], { queues: { default: { concurrency: 1 } } });
-        const failing = await work.delay('failing');
-        await until(async () => (await failing.status())?.state === 'retry');
-        const running = await work.delay('running');
-        await until(() => ran.length === 2);
-        const waiting = await work.delay('waiting');
-        const delayed = await work.applyAsync('delayed', { countdown: '1h' });
-
-        await expect(running.revoke()).resolves.toBe(false);
-        for (const result of [failing, waiting, delayed]) {
-            await expect(result.revoke()).resolves.toBe(true);
-            await expect(result.status()).resolves.toBeNull();
-            await expect(result.revoke()).resolves.toBe(false);
-        }
-        finish.open();
-        await running.get(patience);
-        await expect(running.revoke()).resolves.toBe(false);
-        await expect(running.status()).resolves.toMatchObject({ state: 'success' });
-        expect(ran).toEqual(['failing', 'running']);
-    });
-
-    describe('queues', () => {
-        test('work on as many tasks at a time as they may, and do not hold each other up', async () => {
-            const finish = gate();
-            const running: Record<string, number> = { default: 0, heavy: 0 };
-            const most: Record<string, number> = { default: 0, heavy: 0 };
-            const create = (queue: string) =>
-                named(`on.${queue}`, async () => {
-                    most[queue] = Math.max(most[queue], ++running[queue]);
-                    await finish.opened;
-                    running[queue]--;
-                }, { queue }); // prettier-ignore
-            const tasks = [create('default'), create('heavy')];
-            const { extension } = start(tasks, { queues: { default: { concurrency: 3 }, heavy: { concurrency: 1 } } });
-            const results = await Promise.all([1, 2, 3, 4, 5].flatMap(() => tasks.map((task) => task.delay())));
-            await until(() => running.default === 3 && running.heavy === 1);
-            await sleep(100);
-            await expect(extension.status()).resolves.toEqual({
-                default: { waiting: 2, active: 3, delayed: 0, failed: 0 },
-                heavy: { waiting: 4, active: 1, delayed: 0, failed: 0 },
-            });
-            finish.open();
-            for (const result of results) await result.get(patience);
-            expect(most).toEqual({ default: 3, heavy: 1 });
-        });
-
-        test('count what is delayed and what has failed', async () => {
-            const work = named('work', () => Promise.reject(new Error('no')));
-            const { extension } = start([work]);
-            await (await work.delay()).get(patience).catch(() => undefined);
-            await work.applyAsync(undefined, { countdown: '1h' });
-            await expect(extension.status()).resolves.toEqual({ default: { waiting: 0, active: 0, delayed: 1, failed: 1 } });
-        });
-
-        test('start no more tasks per time than they may', async () => {
-            const startedAt: number[] = [];
-            const work = named('work', () => void startedAt.push(Date.now()));
-            const { extension } = open([work], { queues: { default: { concurrency: 10, rateLimit: { max: 3, per: '1s' } } } });
-            for (let i = 0; i < 7; i++) await work.delay();
-            extension.start();
-            await until(() => startedAt.length === 7);
-            const second = startedAt.map((at) => Math.round((at - startedAt[0]) / 1000));
-            expect(second).toEqual([0, 0, 0, 1, 1, 1, 2]);
-        });
-
-        test('are there for a dashboard', async () => {
-            const work = named('work', () => null);
-            const { extension } = open([work], { queues: { heavy: {} } });
-            const names = (await extension.queues()).map(({ name }) => name.replace(/^[^.]+\./, ''));
-            expect(names).toEqual(broker.name === 'memory' ? [] : ['default', 'heavy']);
         });
     });
 }

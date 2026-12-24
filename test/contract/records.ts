@@ -1,0 +1,169 @@
+import { defineTask } from '../../src';
+import type { TaskOptions } from '../../src';
+import { gate, sleep, until, workbench } from '../support/brokers';
+import type { TestBroker } from '../support/brokers';
+
+const patience = { timeout: '10s' } as const;
+
+/** The same for what is kept, tried again and counted. */
+export function records(broker: TestBroker): void {
+    const { open, start } = workbench(broker);
+    const named = (name: string, run: TaskOptions<any, any>['run'], options: Partial<TaskOptions<any, any>> = {}) =>
+        defineTask<any, any>({ name, run, ...options });
+
+    test('tries again after a failure, and shows it', async () => {
+        const attempts: number[] = [];
+        const work = named(
+            'work',
+            (_data, { attempt }) => {
+                attempts.push(attempt);
+                if (attempt < 3) throw new Error(`busy ${attempt}`);
+                return 'ok';
+            },
+            { retries: 5, retryDelay: '400ms' },
+        );
+        start([work]);
+        const result = await work.delay();
+        const between = await until(async () => {
+            const status = await result.status();
+            return status?.state === 'retry' && status;
+        });
+        expect(between).toMatchObject({ attempts: 1, error: 'busy 1', result: null, finishedAt: null });
+        await expect(result.get(patience)).resolves.toBe('ok');
+        expect(attempts).toEqual([1, 2, 3]);
+        await expect(result.status()).resolves.toMatchObject({ state: 'success', attempts: 3, error: null });
+    });
+
+    test('gives up after the last retry', async () => {
+        let ran = 0;
+        const work = named('work', () => Promise.reject(new Error(`busy ${++ran}`)), { retries: 2, retryDelay: '20ms' });
+        start([work]);
+        const result = await work.delay();
+        await expect(result.get(patience)).rejects.toThrow(/busy 3/);
+        await expect(result.status()).resolves.toMatchObject({ state: 'failure', attempts: 3 });
+        await sleep(100);
+        expect(ran).toBe(3);
+    });
+
+    describe('records', () => {
+        test('count as gone after `keep`, and the id can be used again', async () => {
+            const ran: string[] = [];
+            const work = named('work', (_data, { id }) => { ran.push(id); if (id === 'fails') throw new Error('no'); }); // prettier-ignore
+            start([work], { keep: { completed: '1s', failed: '1s' } });
+            const check = async (id: string) => {
+                await (await work.applyAsync(undefined, { id })).get(patience).catch(() => undefined);
+                await expect(work.asyncResult(id).status()).resolves.not.toBeNull();
+                await sleep(1100);
+                await expect(work.asyncResult(id).status()).resolves.toBeNull();
+                // Many at once, because each of them has to replace the old record.
+                await Promise.all(Array.from({ length: 10 }, () => work.applyAsync(undefined, { id })));
+                await work.asyncResult(id).get(patience).catch(() => undefined);
+            };
+            await Promise.all([check('works'), check('fails')]);
+            await sleep(100);
+            expect(ran.sort()).toEqual(['fails', 'fails', 'works', 'works']);
+        });
+
+        test('can be removed with forget(), but only after the end', async () => {
+            const finish = gate();
+            let ran = 0;
+            const work = named('work', () => (ran++, finish.opened));
+            start([work]);
+            const result = await work.applyAsync(undefined, { id: 'x' });
+            await until(() => ran === 1);
+            await expect(result.forget()).resolves.toBe(false);
+            finish.open();
+            await result.get(patience);
+            await expect(result.forget()).resolves.toBe(true);
+            await expect(result.forget()).resolves.toBe(false);
+            await expect(result.status()).resolves.toBeNull();
+            await (await work.applyAsync(undefined, { id: 'x' })).get(patience);
+            expect(ran).toBe(2);
+        });
+    });
+
+    test('revoke() removes what has not started', async () => {
+        const finish = gate();
+        const ran: string[] = [];
+        const work = named(
+            'work',
+            async (name: string) => {
+                ran.push(name);
+                if (name === 'running') await finish.opened;
+                if (name === 'failing') throw new Error('busy');
+            },
+            { retries: 1, retryDelay: '1h' },
+        );
+        start([work], { queues: { default: { concurrency: 1 } } });
+        const failing = await work.delay('failing');
+        await until(async () => (await failing.status())?.state === 'retry');
+        const running = await work.delay('running');
+        await until(() => ran.length === 2);
+        const waiting = await work.delay('waiting');
+        const delayed = await work.applyAsync('delayed', { countdown: '1h' });
+
+        await expect(running.revoke()).resolves.toBe(false);
+        for (const result of [failing, waiting, delayed]) {
+            await expect(result.revoke()).resolves.toBe(true);
+            await expect(result.status()).resolves.toBeNull();
+            await expect(result.revoke()).resolves.toBe(false);
+        }
+        finish.open();
+        await running.get(patience);
+        await expect(running.revoke()).resolves.toBe(false);
+        await expect(running.status()).resolves.toMatchObject({ state: 'success' });
+        expect(ran).toEqual(['failing', 'running']);
+    });
+
+    describe('queues', () => {
+        test('work on as many tasks at a time as they may, and do not hold each other up', async () => {
+            const finish = gate();
+            const running: Record<string, number> = { default: 0, heavy: 0 };
+            const most: Record<string, number> = { default: 0, heavy: 0 };
+            const create = (queue: string) =>
+                named(`on.${queue}`, async () => {
+                    most[queue] = Math.max(most[queue], ++running[queue]);
+                    await finish.opened;
+                    running[queue]--;
+                }, { queue }); // prettier-ignore
+            const tasks = [create('default'), create('heavy')];
+            const { extension } = start(tasks, { queues: { default: { concurrency: 3 }, heavy: { concurrency: 1 } } });
+            const results = await Promise.all([1, 2, 3, 4, 5].flatMap(() => tasks.map((task) => task.delay())));
+            await until(() => running.default === 3 && running.heavy === 1);
+            await sleep(100);
+            await expect(extension.status()).resolves.toEqual({
+                default: { waiting: 2, active: 3, delayed: 0, failed: 0 },
+                heavy: { waiting: 4, active: 1, delayed: 0, failed: 0 },
+            });
+            finish.open();
+            for (const result of results) await result.get(patience);
+            expect(most).toEqual({ default: 3, heavy: 1 });
+        });
+
+        test('count what is delayed and what has failed', async () => {
+            const work = named('work', () => Promise.reject(new Error('no')));
+            const { extension } = start([work]);
+            await (await work.delay()).get(patience).catch(() => undefined);
+            await work.applyAsync(undefined, { countdown: '1h' });
+            await expect(extension.status()).resolves.toEqual({ default: { waiting: 0, active: 0, delayed: 1, failed: 1 } });
+        });
+
+        test('start no more tasks per time than they may', async () => {
+            const startedAt: number[] = [];
+            const work = named('work', () => void startedAt.push(Date.now()));
+            const { extension } = open([work], { queues: { default: { concurrency: 10, rateLimit: { max: 3, per: '1s' } } } });
+            for (let i = 0; i < 6; i++) await work.delay();
+            extension.start();
+            await until(() => startedAt.length === 6);
+            const second = startedAt.map((at) => Math.round((at - startedAt[0]) / 1000));
+            expect(second).toEqual([0, 0, 0, 1, 1, 1]);
+        });
+
+        test('are there for a dashboard', async () => {
+            const work = named('work', () => null);
+            const { extension } = open([work], { queues: { heavy: {} } });
+            const names = (await extension.queues()).map(({ name }) => name.replace(/^[^.]+\./, ''));
+            expect(names).toEqual(broker.name === 'memory' ? [] : ['default', 'heavy']);
+        });
+    });
+}

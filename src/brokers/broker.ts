@@ -52,6 +52,16 @@ export interface Working {
 /** What is stored: ids are unique within a task. Encoded, because BullMQ refuses some characters and plain numbers. */
 export const storedId = ({ name, id }: Pick<JobRef, 'name' | 'id'>): string => `${name}/${encodeURIComponent(id)}`;
 
+/** The way back. What something else has put into the queue has an id of its own. */
+export function userId(name: string, stored: string): string {
+    if (!stored.startsWith(`${name}/`)) return stored;
+    try {
+        return decodeURIComponent(stored.slice(name.length + 1));
+    } catch {
+        return stored;
+    }
+}
+
 /** Brokers remove old records only in passing, so they have to be recognized. */
 export function hasExpired(state: TaskState, finishedAt: number | null | undefined, keep: Settings['keep']): boolean {
     if (!finishedAt) return false;
@@ -59,4 +69,9 @@ export function hasExpired(state: TaskState, finishedAt: number | null | undefin
     return state === 'failure' && Date.now() - finishedAt > keep.failedMs;
 }
 
+export const isEnd = (state: TaskState): boolean => state === 'success' || state === 'failure';
+
 export const STEP_OF_MORE = 'is a step of a chain or a group, which can only be removed as a whole';
+
+/** The beginning of the reason why a step never ran. The rest is the task that failed first, and why it did. */
+export const NOT_RUN = 'not run, because a step before it failed: ';

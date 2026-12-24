@@ -1,13 +1,15 @@
 import type { Broker, NewJob, Working } from './brokers/broker';
+import { BullBroker } from './brokers/bullmq';
 import { MemoryBroker } from './brokers/memory';
 import { resolveEnvironment } from './definition';
 import type { Settings } from './definition';
 import { idProblem } from './defineTask';
 import { Log } from './log';
-import { Result, within } from './result';
+import { Result } from './result';
 import { GROUP, Runner } from './runner';
 import { TIMING } from './timing';
 import type { QueueCounts, QueueOptions, TaskStatus } from './types';
+import { within } from './wait';
 
 /** What `queue()` has made of its options: connects the tasks, the broker and the runner. */
 export class App {
@@ -23,9 +25,11 @@ export class App {
     /** Throws if the broker or the worker is not valid. Until then nothing depends on where it runs. */
     open(): { broker: Broker; workOn: string[] } {
         if (this.opened) return this.opened;
-        const { broker, workOn, warning } = resolveEnvironment(this.options, this.settings);
-        if (warning) this.log.write('Warn', warning);
-        return (this.opened = { broker: new MemoryBroker(this.settings, this.log), workOn });
+        const { settings, log } = this;
+        const { broker, workOn, warning } = resolveEnvironment(this.options, settings);
+        if (warning) log.write('Warn', warning);
+        const opened = broker.kind === 'memory' ? new MemoryBroker(settings, log) : new BullBroker(broker, settings, workOn.length, log);
+        return (this.opened = { broker: opened, workOn });
     }
 
     /** The queue of a task. The id of a group begins with the one it is in. */
@@ -80,7 +84,7 @@ export class App {
             runner.abort('the server is stopping');
             if (!(await within(TIMING.stopGraceMs, idle))) runner.giveUp();
         }
-        await within(TIMING.closeMs, working.close());
+        await working.close();
         return ended;
     }
 

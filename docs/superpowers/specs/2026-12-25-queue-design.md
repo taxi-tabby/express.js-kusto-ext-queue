@@ -346,6 +346,15 @@ export const startReport = defineTask({
   둘 다 `reconnectOnError` 에서 `READONLY` 오류면 2 를 돌려준다(다시 연결하고 그 명령을 다시 보낸다). 넣는 쪽 객체에 `skipVersionCheck: true` 를 주면 콘솔 경고가 사라진다.
 - **되돌리기:** `await job.moveToWait(token); await job.changePriority({ priority: 0, lifo: true }); throw new WaitingError();`
 - **모르는 작업:** `await job.moveToDelayed(시각, token); throw new DelayedError();` 시도 횟수는 그대로고 `attemptsStarted` 만 는다.
+- **멈추기:** `worker.close()` 를 부르지 않는다. 닫히기 시작한 워커는 기록에 실패해도 다시 하지 않고, 연결 오류를 작업의 실패로 적는다.
+  `worker.pause()` 로 새 작업만 막고(브로커가 없으면 끝나지 않으므로 기다리지 않는다), 공개 메서드 `processJob` 을 감싸 기록까지 끝난 것을 센 뒤 `close(true)` 로 닫는다.
+  `close(true)` 뒤에는 아무것도 기록하지 않으므로 남은 작업은 잠금이 풀린 뒤 다른 워커가 받는다.
+- **조용한 재시도:** 기록하다 만난 연결 오류를 BullMQ 는 `error` 이벤트 없이 되풀이한다. 그래서 풀과 연결에서 직접 듣고 로그로 알린다.
+- **워커의 주 반복:** `autorun: false` 로 만들어 `run()` 을 기다린다. 멈추지 않았는데 끝나거나 거절되면 그 워커는 죽은 것이므로 새로 만든다.
+- **실행하지 않고 실패하는 작업:** `job.deferredFailure` 에 이유가 있다(`child … failed`, `job stalled more than allowable limit`). `processJob` 전에 바꾸면 바꾼 글이 저장된다.
+- **묶음을 Redis 에 넣기:** `FlowProducer.add` 는 MULTI 의 답 가운데 맨 앞(뿌리) 것만 본다. 메모리가 도중에 차면 일부가 빠진 채 성공으로 돌아오므로 `getBackend().addFlow` 를 감싸 모두 확인한다. PostgreSQL 은 함수 하나라서 전부 들어가거나 하나도 들어가지 않는다.
+- **앞 단계의 결과:** 끝날 때 다음 단계 쪽에 따로 저장된다. 앞 단계의 기록이 `removeOnComplete` 의 기간이 지나 지워져도 남는다.
+- **데이터가 없는 작업:** PostgreSQL 은 `null` 을 `{}` 로 돌려준다. 작업의 옵션에 표시(`kusto`)를 함께 저장한다. 앞 단계가 없다는 표시도 넣어 결과를 묻지 않는다(작은 작업이 2,500개/초에서 3,200개/초).
 - **대기 시간과 횟수:** 던지기 직전에 `job.opts.attempts = job.attemptsMade + 2`, `job.opts.backoff = { type: 'fixed', delay }` 로 바꾸면 그대로 따른다. 저장되지는 않는다. 끝내려면 `UnrecoverableError` 를 던진다.
 - **이어 실행:** `FlowProducer.add` 하나로 넣는다. 단계에는 `failParentOnFailure`, `group` 의 작업에는 `ignoreDependencyOnFailure` 를 준다.
   순서는 id 끝의 번호로 맞춘다. 결과는 `getChildrenValues()`, 실패는 `getIgnoredChildrenFailures()`, 개수는 `getDependenciesCount()`.
