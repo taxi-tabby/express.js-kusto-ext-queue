@@ -1,9 +1,23 @@
-import { resolveEnvironment, resolveOptions } from './definition';
-import { Log } from './log';
-import type { KustoExtension, QueueOptions } from './types';
+import type { Queue } from 'bullmq';
+import { App } from './app';
+import { QueueTask } from './defineTask';
+import { resolveOptions } from './definition';
+import type { KustoExtension, QueueCounts, QueueOptions } from './types';
 
 export interface QueueExtension extends KustoExtension {
     name: string;
+    /** Work on the queues without a server, e.g. in a test. With a server this happens when it listens. */
+    start(): void;
+    /**
+     * Take no more tasks and wait for those that are running: up to `graceMs` (default: `SHUTDOWN_DRAIN_MS`, or 25 seconds).
+     * Then their `signal` is aborted, and a second later the rest goes back to the queue, for another process.
+     * `true` if all of them have ended by themselves. Tasks can still be added.
+     */
+    stop(graceMs?: number): Promise<boolean>;
+    /** How many tasks there are in each queue. Steps that wait for others are not counted. */
+    status(): Promise<Record<string, QueueCounts>>;
+    /** The BullMQ queues, for a dashboard such as bull-board. Empty with the memory broker. */
+    queues(): Promise<Queue[]>;
 }
 
 /**
@@ -11,14 +25,17 @@ export interface QueueExtension extends KustoExtension {
  * Throws if a task or a queue is not valid. The broker and the worker are checked when the server starts.
  */
 export function queue(options: QueueOptions): QueueExtension {
-    const settings = resolveOptions(options);
-    const log = new Log();
+    const app = new App(options, resolveOptions(options));
+    for (const task of options.tasks) (task as QueueTask).bind(app);
     return {
         name: '@expressjs-kusto/queue',
-        onInit(context) {
-            log.target = context.log;
-            const { warning } = resolveEnvironment(options, settings);
-            if (warning) log.write('Warn', warning);
+        onInit({ log }) {
+            app.log.target = log;
+            app.open();
         },
+        start: () => app.start(),
+        stop: (graceMs) => app.stop(graceMs),
+        status: () => app.status(),
+        queues: () => app.queues(),
     };
 }

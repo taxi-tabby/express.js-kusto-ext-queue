@@ -48,3 +48,12 @@ export function causesOf(error: Error): unknown[] {
 export function briefly(value: unknown): string {
     return inspect(value, { depth: -1 });
 }
+
+/** Enough to understand it. A message can hold the whole page that a server answered with. */
+const MAX_TEXT = 2000;
+
+/** The text of an error as every broker can store it: PostgreSQL refuses NUL characters and halves of characters. */
+export function storableText(text: string, most = MAX_TEXT): string {
+    const short = text.length > most ? `${text.slice(0, most)}…` : text;
+    return short.replace(/\0/g, '\\0').replace(/\p{Surrogate}/gu, '\ufffd');
+}

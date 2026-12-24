@@ -1,3 +1,4 @@
+import { types } from 'util';
 import { toError } from './thrown';
 
 /** PostgreSQL gives up at a few thousand levels. */
@@ -42,7 +43,10 @@ function shorten(path: string): string {
 function look(value: unknown, parents: object[]): Problem | null {
     if (value === null || typeof value === 'boolean') return null;
     if (typeof value === 'number') return Number.isFinite(value) ? null : lost(String(value));
-    if (typeof value === 'string') return UNSTORABLE.test(value) ? { path: '', text: unstorable(value) } : null;
+    if (typeof value === 'string') {
+        const text = textProblem(value);
+        return text ? { path: '', text } : null;
+    }
     if (typeof value === 'undefined') return lost('undefined');
     if (typeof value !== 'object') return lost(`a ${typeof value}`, typeof value);
 
@@ -66,12 +70,13 @@ function lookAtObject(value: object, parents: object[]): Problem | null {
     const prototype = Object.getPrototypeOf(value);
     // A plain object can come from another realm, so its prototype is any that has none itself.
     if (prototype !== null && Object.getPrototypeOf(prototype) !== null) {
-        const kind = value instanceof Date ? 'Date' : String(prototype.constructor?.name || 'class instance');
+        const kind = types.isDate(value) ? 'Date' : String(prototype.constructor?.name || 'class instance');
         return lost(`a ${kind}`, kind, 'a plain object');
     }
     for (const [key, item] of Object.entries(value)) {
         if (item === undefined) continue;
-        if (UNSTORABLE.test(key)) return { path: '', text: `has a key that ${unstorable(key)}` };
+        const unusable = textProblem(key);
+        if (unusable) return { path: '', text: `has a key that ${unusable}` };
         const problem = look(item, parents);
         if (problem) return { ...problem, path: `${/^[\w$]+$/.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`}${problem.path}` };
     }
@@ -83,7 +88,9 @@ function lost(what: string, kind = what, otherwise?: string): Problem {
     return { path: '', text: `is ${what}, which JSON cannot hold${hint ? `; use ${hint}` : ''}` };
 }
 
-function unstorable(text: string): string {
+/** Why a text cannot be stored, or `null`. */
+export function textProblem(text: string): string | null {
+    if (!UNSTORABLE.test(text)) return null;
     return text.includes('\0')
         ? 'contains a NUL character, which cannot be stored'
         : 'contains half of a character, which cannot be stored (cut in the middle of an emoji?)';
