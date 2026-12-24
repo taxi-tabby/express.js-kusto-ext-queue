@@ -39,6 +39,8 @@ export interface Broker {
     queues(): Promise<Queue[]>;
     /** Hand out tasks until `halt()`. */
     work(queues: string[], run: (job: ActiveJob) => Promise<Verdict>): Working;
+    /** `stop()` is done, so the process may end. */
+    stopped(): void;
 }
 
 export interface Working {

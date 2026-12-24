@@ -14,7 +14,6 @@ export class RedisLink implements Link {
     readonly backend = loadBullMQ().createRedisBackend;
     readonly adding: Link['adding'];
     private readonly adder: Redis;
-    private worker: Redis | undefined;
     private renewedAt = -Infinity;
 
     constructor(
@@ -31,9 +30,9 @@ export class RedisLink implements Link {
         this.adding = { connection: this.adder, skipVersionCheck: true };
     }
 
-    /** Goes on trying until it is recorded that a task has ended, however long that takes. */
-    get working(): Link['working'] {
-        this.worker ??= this.connect({
+    /** It goes on trying until it is recorded that a task has ended, however long that takes. */
+    openWorking() {
+        const connection = this.connect({
             maxRetriesPerRequest: null,
             socketTimeout: TIMING.silenceMs,
             // During a failover a server becomes read-only: connect again, and send the command again.
@@ -43,7 +42,7 @@ export class RedisLink implements Link {
                 return 2;
             },
         });
-        return { connection: this.worker };
+        return { options: { connection }, close: () => connection.disconnect() };
     }
 
     async prepare(): Promise<void> {
@@ -85,11 +84,6 @@ export class RedisLink implements Link {
             const release = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end";
             await this.adder.eval(release, 1, key, token).catch(() => undefined); // it expires
         }
-    }
-
-    closeWorking(): void {
-        this.worker?.disconnect();
-        this.worker = undefined;
     }
 
     private connect(options: RedisOptions): Redis {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import type { Broker, NewJob, Working } from './brokers/broker';
+import type { Broker, NewJob } from './brokers/broker';
 import { BullBroker } from './brokers/bullmq';
 import { MemoryBroker } from './brokers/memory';
 import { resolveEnvironment } from './definition';
@@ -7,17 +7,26 @@ import type { Settings } from './definition';
 import { idProblem } from './defineTask';
 import { Log } from './log';
 import { Result } from './result';
-import { GROUP, Runner } from './runner';
-import { TIMING } from './timing';
+import { GROUP } from './runner';
+import { Shift } from './shift';
 import type { QueueCounts, QueueOptions, TaskStatus } from './types';
-import { within } from './wait';
+
+/** The grace of `Core.drain()`, read by the same rule: a typo must not mean "no grace at all". */
+function defaultGraceMs(): number {
+    const raw = process.env.SHUTDOWN_DRAIN_MS?.trim();
+    const ms = Number(raw);
+    return raw && Number.isInteger(ms) && ms >= 0 ? ms : 25_000;
+}
 
 /** What `queue()` has made of its options: connects the tasks, the broker and the runner. */
 export class App {
     private static latest: App | undefined;
     readonly log = new Log();
     private opened: { broker: Broker; workOn: string[] } | undefined;
-    private worker: { runner: Runner; working: Working } | undefined;
+    private shift: Shift | undefined;
+    /** These take no more tasks, but some of theirs are still running. */
+    private readonly ending = new Set<Shift>();
+    private stopping: Promise<boolean> | undefined;
 
     constructor(
         private readonly options: QueueOptions,
@@ -38,7 +47,7 @@ export class App {
         const { settings, log } = this;
         const { broker, workOn, warning } = resolveEnvironment(this.options, settings);
         if (warning) log.write('Warn', warning);
-        const opened = broker.kind === 'memory' ? new MemoryBroker(settings, log) : new BullBroker(broker, settings, workOn.length, log);
+        const opened = broker.kind === 'memory' ? new MemoryBroker(settings, log) : new BullBroker(broker, settings, log);
         return (this.opened = { broker: opened, workOn });
     }
 
@@ -78,28 +87,40 @@ export class App {
     }
 
     start(): void {
-        if (this.worker) return;
+        if (this.shift) return;
         const { broker, workOn } = this.open();
+        this.stopping = undefined;
+        this.log.write('Info', workOn.length > 0 ? `works on ${workOn.join(', ')}` : 'adds tasks and works on none');
         broker.connect();
-        const runner = new Runner(this.settings.tasks, this.log);
-        this.worker = { runner, working: broker.work(workOn, (job) => runner.run(job)) };
+        this.shift = new Shift(broker, workOn, this.settings.tasks, this.log);
     }
 
-    async stop(graceMs = 25_000): Promise<boolean> {
-        const { worker } = this;
-        if (!worker) return true;
-        this.worker = undefined;
-        const { runner, working } = worker;
-        working.halt();
-        runner.takeNoMore();
-        const idle = working.idle().then(() => true);
-        const ended = (await within(graceMs, idle)) ?? false;
-        if (!ended) {
-            runner.abort('the server is stopping');
-            if (!(await within(TIMING.stopGraceMs, idle))) runner.giveUp();
-        }
-        await working.close();
-        return ended;
+    /** Take no more tasks, because the server is closing. */
+    halt(): void {
+        const { shift } = this;
+        if (!shift) return;
+        this.shift = undefined;
+        this.ending.add(shift);
+        void shift.halt().then(() => this.ending.delete(shift));
+        if (this.open().workOn.length === 0) return;
+        const { length } = shift.running;
+        const running = shift.running.slice(0, 10).join(', ') + (length > 10 ? ` and ${length - 10} more` : '');
+        this.log.write('Info', `takes no more tasks${running && `, still running: ${running}`}`);
+    }
+
+    /** Every call until the next `start()` gets the same answer, but a later one can shorten the time. */
+    stop(graceMs?: number): Promise<boolean> {
+        this.halt();
+        const valid = typeof graceMs === 'number' && graceMs >= 0;
+        const ended = this.end(valid ? graceMs : defaultGraceMs());
+        return (this.stopping ??= ended.finally(() => this.opened?.broker.stopped()));
+    }
+
+    private async end(graceMs: number): Promise<boolean> {
+        const shifts = [...this.ending];
+        const ended = await Promise.all(shifts.map((shift) => shift.end(graceMs)));
+        for (const shift of shifts) this.ending.delete(shift);
+        return ended.every(Boolean);
     }
 
     /** `undefined` if there cannot be such a task. Ids come from URLs. */

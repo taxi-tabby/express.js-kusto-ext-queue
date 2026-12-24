@@ -1,3 +1,4 @@
+import { checkDriver } from './brokers/drivers';
 import { QueueTask } from './defineTask';
 import { DAY, HOUR, readDuration } from './duration';
 import { briefly } from './thrown';
@@ -122,6 +123,7 @@ export function resolveEnvironment(options: Pick<QueueOptions, 'broker' | 'worke
     const wanted = typeof options.broker === 'string' ? options.broker.trim() : options.broker;
     const missing = wanted === undefined || wanted === '';
     const broker = problems.check('', () => (missing ? missingBroker() : readBroker(wanted)));
+    if (broker) problems.check('', () => checkDriver(broker.kind));
     const workOn = problems.check('worker', () => readWorker(options.worker, queues, broker));
     problems.throwIfAny();
     return {

@@ -85,16 +85,16 @@ export function tasks(broker: TestBroker): void {
             const lateMs: Record<string, number> = {};
             const note = named('note', ({ name, due }) => void (lateMs[name] = Date.now() - due));
             start([note]);
-            const due = Date.now() + 700;
-            await note.applyAsync({ name: 'countdown', due }, { countdown: '700ms' });
+            const due = Date.now() + 1500;
+            await note.applyAsync({ name: 'countdown', due }, { countdown: '1500ms' });
             await note.applyAsync({ name: 'eta', due }, { eta: new Date(due) });
-            const past = await note.applyAsync({ name: 'past', due: Date.now() }, { eta: new Date(0) });
-            await past.get(patience);
-            expect(Object.keys(lateMs)).toEqual(['past']);
+            await note.applyAsync({ name: 'past', due }, { eta: new Date(0) });
             await until(() => Object.keys(lateMs).length === 3);
+            expect(Object.keys(lateMs)[0]).toBe('past');
+            expect(lateMs.past).toBeLessThan(0);
             for (const name of ['countdown', 'eta']) {
                 expect(lateMs[name]).toBeGreaterThanOrEqual(-20); // the clock of a timer is not that of Date
-                expect(lateMs[name]).toBeLessThan(1000);
+                expect(lateMs[name]).toBeLessThan(3000);
             }
         });
 

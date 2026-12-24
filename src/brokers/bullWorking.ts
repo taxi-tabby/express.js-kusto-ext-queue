@@ -35,6 +35,7 @@ interface Parts {
 export class BullWorking implements Working {
     private readonly loops: Promise<void>[];
     private readonly workers = new Set<Worker>();
+    private connection: ReturnType<Link['openWorking']> | undefined;
     /** Tasks that are running, or whose end is being recorded. */
     private busy = 0;
     private idleAgain: (() => void)[] = [];
@@ -67,7 +68,7 @@ export class BullWorking implements Working {
         await within(TIMING.closeMs, Promise.all(this.loops)); // a task can still be on its way, and is handed back
         this.closed = true;
         for (const worker of this.workers) worker.close(true).catch(() => undefined);
-        this.parts.link.closeWorking();
+        this.connection?.close();
     }
 
     /** A worker that has no connection when it is made never recovers, so another one is made. */
@@ -108,8 +109,9 @@ export class BullWorking implements Working {
             removeOnFail: { age: Math.ceil(failedMs / 1000) },
         };
         const { Worker } = loadBullMQ();
-        const name = names.get(queue)!;
-        const worker = new Worker(name, (job: Job, token?: string) => this.process(job, token!), { ...options, ...link.working }, link.backend) as Worker;
+        const connection = (this.connection ??= link.openWorking(names.size));
+        const process = (job: Job, token?: string) => this.process(job, token!);
+        const worker = new Worker(names.get(queue)!, process, { ...options, ...connection.options }, link.backend) as Worker;
 
         const { processJob } = worker;
         worker.processJob = async (job, ...rest) => {

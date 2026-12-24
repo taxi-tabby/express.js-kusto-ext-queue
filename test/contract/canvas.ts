@@ -113,7 +113,10 @@ export function canvas(broker: TestBroker): void {
             });
             start([page]);
             const result = await group([0, 1, 2, 3].map((n) => page.s(n))).delay();
-            await until(async () => ((await result.status())!.progress as any).failed === 2);
+            await until(async () => {
+                const { done, failed } = (await result.status())!.progress as any;
+                return done === 1 && failed === 2;
+            });
             await sleep(100);
             await expect(result.status()).resolves.toMatchObject({ state: 'pending', progress: { done: 1, failed: 2, total: 4 } });
             slow.open();

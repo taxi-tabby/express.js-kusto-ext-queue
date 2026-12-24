@@ -12,19 +12,19 @@ const SCHEMA = 'bullmq';
 const TEMPORARY = /^(08|40|53|57|58)|^25006$/;
 const NO_PERMISSION = '42501';
 
+/** Connections for adding and asking, and for what the workers record. */
+const SHARED = 4;
+
 /** One pool for everything, because connections to PostgreSQL are expensive. */
 export class PostgresLink implements Link {
     readonly backend = loadBullMQ().createPostgresBackend;
     readonly adding: { connection: Pool };
-    readonly working: { connection: Pool };
     private readonly connection: ClientConfig;
     private readonly pool: Pool;
     private replacing: Promise<unknown> = Promise.resolve();
 
-    /** `queues`: how many this process works on. Each of them keeps one connection to be notified. */
     constructor(
         { url }: BrokerSettings,
-        queues: number,
         private readonly health: Health,
     ) {
         this.connection = {
@@ -33,11 +33,18 @@ export class PostgresLink implements Link {
             keepAlive: true,
             keepAliveInitialDelayMillis: 10_000,
         };
-        this.pool = createPool(health, { ...this.connection, max: queues + 4, idleTimeoutMillis: TIMING.idleMs, allowExitOnIdle: true });
+        this.pool = createPool(health, { ...this.connection, max: SHARED, idleTimeoutMillis: TIMING.idleMs, allowExitOnIdle: true });
         this.pool.setMaxListeners(0); // BullMQ adds one for each of its objects
         this.pool.on('error', (error) => health.bad(error)); // of a connection that was idle
         this.pool.on('connect', () => health.connected());
-        this.adding = this.working = { connection: this.pool };
+        this.adding = { connection: this.pool };
+    }
+
+    /** Each worker keeps one connection to be notified, and gives it back when it is closed. */
+    openWorking(queues: number) {
+        const { options } = this.pool;
+        options.max += queues;
+        return { options: this.adding, close: () => void (options.max -= queues) };
     }
 
     /** With a connection of its own, because a new version of BullMQ may have a lot to change: that can take longer than any other call. */
@@ -77,9 +84,6 @@ export class PostgresLink implements Link {
         this.replacing = turn.catch(() => undefined);
         return turn;
     }
-
-    /** The pool stays for adding. BullMQ gives back what its workers have used. */
-    closeWorking(): void {}
 
     private async locked<T>(name: string, work: () => Promise<T>): Promise<T> {
         let client: PoolClient | undefined;

@@ -127,11 +127,15 @@ export class MemoryBroker implements Broker {
                 if (this.run === run) this.run = undefined;
             },
             idle: () => new Promise((resolve) => (this.active === 0 ? resolve() : this.idleAgain.push(resolve))),
-            close: async () => {
-                const left = [...this.entries.values()].filter((entry) => !hasEnded(entry)).length;
-                if (left > 0) this.log.write('Warn', `${left} tasks have not ended, and will be lost with this process: broker is 'memory'`);
-            },
+            close: async () => undefined,
         };
+    }
+
+    stopped(): void {
+        const left = [...this.entries.values()].filter((entry) => !hasEnded(entry)).length;
+        if (left === 0) return;
+        const tasks = left === 1 ? '1 task has' : `${left} tasks have`;
+        this.log.write('Warn', `${tasks} not ended, and will be lost with this process: broker is 'memory'`);
     }
 
     private insert(job: NewJob, parent: Entry | undefined): Entry {

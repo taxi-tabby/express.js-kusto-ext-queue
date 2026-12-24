@@ -2,6 +2,7 @@ import type { Queue } from 'bullmq';
 import { App } from './app';
 import { QueueTask } from './defineTask';
 import { resolveOptions } from './definition';
+import { whileListening } from './server';
 import type { KustoExtension, QueueCounts, QueueOptions } from './types';
 
 export interface QueueExtension extends KustoExtension {
@@ -29,9 +30,10 @@ export function queue(options: QueueOptions): QueueExtension {
     for (const task of options.tasks) (task as QueueTask).bind(app);
     return {
         name: '@expressjs-kusto/queue',
-        onInit({ log }) {
+        onInit({ app: server, log }) {
             app.log.target = log;
             app.open();
+            whileListening(server, app);
         },
         start: () => app.start(),
         stop: (graceMs) => app.stop(graceMs),

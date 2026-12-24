@@ -65,11 +65,9 @@ export class BullBroker implements Broker {
     private opening: Promise<Opened> | undefined;
     private opened: Opened | undefined;
 
-    /** `worked`: how many queues this process works on. */
     constructor(
         private readonly broker: BrokerSettings,
         private readonly settings: Settings,
-        private readonly worked: number,
         private readonly log: Log,
     ) {
         this.label = broker.label;
@@ -135,14 +133,16 @@ export class BullBroker implements Broker {
         return new BullWorking({ names, link: this.connection(), open: () => this.open(), settings, health, log, run });
     }
 
+    stopped(): void {} // the tasks wait in the broker
+
     /** Resolves when the broker can be used for the first time, however long that takes. */
     private open(): Promise<Opened> {
         return (this.opening ??= this.keepOpening());
     }
 
     private connection(): Link {
-        const { broker, worked, health, log } = this;
-        return (this.link ??= broker.kind === 'redis' ? new RedisLink(broker, health, log) : new PostgresLink(broker, worked, health));
+        const { broker, health, log } = this;
+        return (this.link ??= broker.kind === 'redis' ? new RedisLink(broker, health, log) : new PostgresLink(broker, health));
     }
 
     /** BullMQ objects that were made without a connection never recover, so they are made after one and thrown away if it fails. */

@@ -136,6 +136,19 @@ describe('broker and worker', () => {
         expect(() => queue({ tasks: [task()], broker: undefined, worker: 'nonsense' })).not.toThrow();
     });
 
+    test.each([
+        ['ioredis', 'Redis', 'redis://localhost'],
+        ['pg', 'PostgreSQL', 'postgres://localhost/app'],
+    ])('reports with the other problems that %s is not installed', (name, product, broker) => {
+        jest.doMock(name, () => {
+            throw Object.assign(new Error(`Cannot find module '${name}'`), { code: 'MODULE_NOT_FOUND' });
+        });
+        const message = refusedAtStart({ broker, worker: 'heavy' });
+        jest.dontMock(name);
+        expect(message).toContain(`broker is a ${product} address, but the package '${name}' is not installed: npm install ${name}`);
+        expect(message).toContain('there is no queue "heavy"');
+    });
+
     test('never writes the password of the broker', () => {
         const log = init(queue({ tasks: [task()], broker: 'postgres://app:hunter2@127.0.0.1:1/app?sslpassword=hunter2' }));
         expect(printed(log)).not.toContain('hunter2');

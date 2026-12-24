@@ -16,8 +16,8 @@ export interface Link {
     readonly backend: BackendFactory<any, any>;
     /** For BullMQ objects that add and ask. They must be made after `prepare()`. */
     readonly adding: Connection;
-    /** For those that work. */
-    readonly working: Connection;
+    /** For as many workers as there are `queues`. The one who has asked for it closes it. */
+    openWorking(queues: number): { readonly options: Connection; close(): void };
     /** Connect, and create the tables where there are any. Can take for ever. */
     prepare(): Promise<void>;
     /** Whether there is a connection. Without one a call could be sent much later, when nobody expects it any more. */
@@ -27,7 +27,6 @@ export interface Link {
     renew(): void;
     /** Run something while no other process does the same. */
     exclusively<T>(name: string, work: () => Promise<T>): Promise<T>;
-    closeWorking(): void;
 }
 
 /** The server itself has said this: PostgreSQL adds a severity, and `ioredis` has a class for it. */
