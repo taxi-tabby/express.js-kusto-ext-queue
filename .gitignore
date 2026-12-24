@@ -1,0 +1,8 @@
+node_modules/
+dist/
+coverage/
+.kusto/
+.superpowers/
+test/.tmp*
+*.log
+.DS_Store
