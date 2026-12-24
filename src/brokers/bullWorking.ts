@@ -6,7 +6,7 @@ import type { ActiveJob, StepResults, Verdict } from '../runner';
 import { messageOf, storableText, toError } from '../thrown';
 import { TIMING } from '../timing';
 import { pause, within } from '../wait';
-import { NOT_RUN, userId } from './broker';
+import { NOT_RUN, slotOf, userId } from './broker';
 import type { Working } from './broker';
 import type { Marks, Opened } from './bullmq';
 import { loadBullMQ } from './drivers';
@@ -230,8 +230,7 @@ function firstReason(name: string, reason: string): string {
     return name === GROUP ? reason : `${name}: ${reason}`;
 }
 
-/** The key of a step is its queue, a colon and its id. The id is the name of the task, a slash, the id of the whole and `.p` or `.0`, `.1`, … */
-const slotOf = (key: string): string => key.slice(key.lastIndexOf('.') + 1);
+/** Of the task in a key or an id. A key is the queue, a colon and the id, and an id begins with the name of the task and a slash. */
 const nameOf = (key: string): string => key.slice(key.lastIndexOf(':') + 1).split('/')[0];
 
 function titleOf(stored: string): string {

@@ -1,4 +1,4 @@
-import type { Client, ClientConfig, Pool, PoolClient, PoolConfig } from 'pg';
+import type { Client, ClientConfig, Pool, PoolClient, PoolConfig, QueryConfig } from 'pg';
 import type { BrokerSettings } from '../definition';
 import { TIMING } from '../timing';
 import { loadBullMQ, loadPg } from './drivers';
@@ -33,7 +33,7 @@ export class PostgresLink implements Link {
             keepAlive: true,
             keepAliveInitialDelayMillis: 10_000,
         };
-        this.pool = createPool(health, { ...this.connection, max: queues + 4, query_timeout: TIMING.silenceMs, allowExitOnIdle: true });
+        this.pool = createPool(health, { ...this.connection, max: queues + 4, idleTimeoutMillis: TIMING.idleMs, allowExitOnIdle: true });
         this.pool.setMaxListeners(0); // BullMQ adds one for each of its objects
         this.pool.on('error', (error) => health.bad(error)); // of a connection that was idle
         this.pool.on('connect', () => health.connected());
@@ -119,10 +119,10 @@ function createPool(health: Health, config: PoolConfig): Pool {
     const { Pool } = loadPg();
     const { ConnectionClosedError } = loadBullMQ();
     class RepeatingPool extends Pool {
-        // The overloads of `query` differ only in their types. BullMQ uses the one that returns a promise.
-        override async query(...args: any[]): Promise<any> {
+        // Of its overloads BullMQ only uses this one.
+        override async query(...[text, values = []]: any[]): Promise<any> {
             try {
-                return await (super.query as (...args: any[]) => Promise<unknown>)(...args);
+                return await super.query({ text, values, query_timeout: patienceFor(values) } as QueryConfig);
             } catch (thrown) {
                 const error = thrown as Error;
                 if (isAnswer(error) && classify(error) === 'refused') throw error;
@@ -132,6 +132,12 @@ function createPool(health: Health, config: PoolConfig): Pool {
         }
     }
     return new RepeatingPool(config);
+}
+
+/** The longer the values, the longer an answer may take: a single statement adds a whole group. 10,000 steps are about 4 MB. */
+function patienceFor(values: unknown[]): number {
+    const length = values.reduce<number>((sum, value) => sum + (typeof value === 'string' ? value.length : 0), 0);
+    return TIMING.silenceMs + length / 50;
 }
 
 function classify(thrown: unknown): Failure {

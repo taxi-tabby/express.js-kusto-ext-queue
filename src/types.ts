@@ -129,10 +129,12 @@ export interface ApplyOptions {
     id?: string;
 }
 
-/** A task with its data, for `chain`, `group` and `chord`. */
+/** A task with its data, or what `chain`, `group` and `chord` have made of several. It can be a step of another one. */
 export interface Signature<R = unknown> {
-    /** Never set. It carries the type of the result. */
-    readonly result?: R;
+    /** Add all of it or nothing. Rejects within 5 seconds if the broker cannot be reached. */
+    delay(): Promise<TaskResult<R>>;
+    /** Never set. It keeps a task itself from being taken for a step: that is `task.s(data)`. */
+    readonly name?: undefined;
 }
 
 export interface Task<D = any, R = unknown> {

@@ -5,7 +5,7 @@ import { GROUP } from '../runner';
 import type { ActiveJob, StepResults, Verdict } from '../runner';
 import { messageOf, storableText } from '../thrown';
 import type { QueueCounts, TaskState, TaskStatus } from '../types';
-import { hasExpired, STEP_OF_MORE, storedId } from './broker';
+import { hasExpired, NOT_RUN, slotOf, STEP_OF_MORE, storedId } from './broker';
 import type { Broker, JobRef, NewJob, Working } from './broker';
 
 interface Entry {
@@ -139,7 +139,7 @@ export class MemoryBroker implements Broker {
             job,
             data: JSON.stringify(job.data),
             parent,
-            slot: parent ? job.id.slice(parent.job.id.length + 1) : '',
+            slot: slotOf(job.id),
             before: [],
             results: { values: {}, failures: {} },
             open: job.before.length,
@@ -263,6 +263,7 @@ export class MemoryBroker implements Broker {
             parent.open--;
             if (place === 'failure' && !parent.job.gathers) {
                 parent.error = parent.reason = entry.reason;
+                this.log.write('Warn', `${parent.job.name} (${parent.job.id}): ${NOT_RUN}${entry.reason}`);
                 this.end(parent, 'failure');
             } else if (parent.open === 0) {
                 this.enqueue(parent, 0);

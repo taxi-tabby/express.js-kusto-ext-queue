@@ -1,7 +1,7 @@
 import path from 'path';
 import ts from 'typescript';
 
-const API = ['defineTask', 'queue', 'Retry'];
+const API = ['chain', 'chord', 'defineTask', 'group', 'queue', 'Retry'];
 
 /** What the compiler says about each piece of code. All of them are checked in one go, which takes seconds. */
 function compile(cases: Record<string, string>): Record<string, string> {
@@ -62,6 +62,16 @@ const GOOD = {
             await progress({ done: attempt }); log.Info(id); await fetch('http://localhost', { signal });
             if (previous === null) throw new Retry({ countdown: '10m', cause: previous });
         } });`,
+    'chain, chord and group': `
+        const page = defineTask({ name: 'page', run: (data: { page: number }) => \`page \${data.page}\` });
+        const merge = defineTask({ name: 'merge', run: (_data: { name: string }, { previous }) => (previous as string[]).length });
+        const pages: string[] = await (await group([page.s({ page: 1 }), page.s({ page: 2 })]).delay()).get({ timeout: '1m' });
+        const count: number = await (await chord([page.s({ page: 1 })], merge.s({ name: 'x' })).delay()).get({ timeout: '1m' });
+        const last: number = await (await chain(page.s({ page: 1 }), merge.s({ name: 'x' })).delay()).get({ timeout: '1m' });
+        const listed: unknown = await (await chain(...[1, 2].map((n) => page.s({ page: n }))).delay()).get({ timeout: '1m' });
+        const mixed: [string, number] = await (await group([page.s({ page: 1 }), merge.s({ name: 'x' })]).delay()).get({ timeout: '1m' });
+        const nested: number[] = await (await group([chain(page.s({ page: 1 }), merge.s({ name: 'x' }))]).delay()).get({ timeout: '1m' });
+        await group.asyncResult('id').status();`,
     'an unset variable for broker and worker': `
         queue({ tasks: [defineTask({ name: 'a', run: (n: number) => n })], broker: process.env.QUEUE_BROKER, worker: process.env.QUEUE_WORKER });`,
 };
@@ -77,6 +87,8 @@ const BAD: Record<string, [code: string, message: RegExp]> = {
     'data left out': [`await defineTask({ name: 'a', run(data: { to: string }) {} }).delay();`, /Expected 1 arguments, but got 0/],
     'a duration without a unit': [`defineTask({ name: 'a', timeout: '30 seconds', run() {} });`, /'"30 seconds"' is not assignable/],
     'get without a timeout': [`await (await defineTask({ name: 'a', run() {} }).delay()).get();`, /Expected 1 arguments/],
+    'a result of another type': [`const n: number = await (await chain(defineTask({ name: 'a', run: () => 'x' }).s()).delay()).get({ timeout: '1m' });`, /'string' is not assignable to type 'number'/],
+    'a task instead of a step': [`chain(defineTask({ name: 'a', run() {} }));`, /No overload matches|not assignable/],
     'an unknown option': [`defineTask({ name: 'a', retry: 3, run() {} });`, /'retry' does not exist/],
 };
 

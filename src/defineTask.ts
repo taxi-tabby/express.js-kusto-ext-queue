@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { types } from 'util';
 import type { App } from './app';
+import { Step } from './canvas';
 import { DAY, readDuration } from './duration';
 import { jsonProblem, textProblem } from './json';
 import { Result } from './result';
@@ -41,7 +42,7 @@ export class QueueTask<D = any, R = unknown> implements Task<D, R> {
         const app = this.boundApp();
         const { id, delayMs } = this.read(() => readApplyOptions(options));
         return app.add<R>({
-            queue: app.queueOf(this.name, '')!,
+            queue: app.queueOf(this.name)!,
             name: this.name,
             id: id ?? randomUUID(),
             mayExist: id !== undefined,
@@ -52,15 +53,15 @@ export class QueueTask<D = any, R = unknown> implements Task<D, R> {
         });
     }
 
-    s(..._data: DataArgument<D>): Signature<R> {
-        throw new Error('not implemented');
+    s(...[data]: DataArgument<D>): Signature<R> {
+        return new Step<R>(this, this.read(() => readData(data)));
     }
 
     asyncResult(id: string): TaskResult<R> {
         return new Result<R>(this.boundApp, this.name, id);
     }
 
-    private readonly boundApp = (): App => {
+    readonly boundApp = (): App => {
         if (this.app) return this.app;
         const where = 'list it in queue({ tasks: […] }) in src/app/extensions/queue.ts';
         throw new Error(`[queue] the task "${this.name}" is not in use: ${where}`);

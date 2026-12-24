@@ -1,3 +1,4 @@
+export { chain, chord, group } from './canvas';
 export { defineTask } from './defineTask';
 export { BrokerError, NoRetry, ResultError, Retry } from './errors';
 export { queue } from './queueExtension';

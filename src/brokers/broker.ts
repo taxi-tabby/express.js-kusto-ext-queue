@@ -16,7 +16,7 @@ export interface NewJob extends JobRef {
     readonly delayMs: number;
     /** The id was chosen by the user, so there may be such a task already. */
     readonly mayExist: boolean;
-    /** Their ids are its own id and `.p` for the step before, or `.0`, `.1`, … for the members of a group. */
+    /** Their ids end with `.p1`, `.p2`, … for a step before, or `.0`, `.1`, … for one of several. See `slotOf`. */
     readonly before: NewJob[];
     /** Runs even if some of `before` have failed: the end of a group. */
     readonly gathers: boolean;
@@ -61,6 +61,9 @@ export function userId(name: string, stored: string): string {
         return stored;
     }
 }
+
+/** Under which name a step hands its result to the one after it: `p`, or its number among several. */
+export const slotOf = (idOrKey: string): string => idOrKey.slice(idOrKey.lastIndexOf('.') + 1).replace(/^p\d+$/, 'p');
 
 /** Brokers remove old records only in passing, so they have to be recognized. */
 export function hasExpired(state: TaskState, finishedAt: number | null | undefined, keep: Settings['keep']): boolean {

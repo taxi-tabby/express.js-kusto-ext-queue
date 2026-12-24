@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import type { Broker, NewJob, Working } from './brokers/broker';
 import { BullBroker } from './brokers/bullmq';
 import { MemoryBroker } from './brokers/memory';
@@ -13,6 +14,7 @@ import { within } from './wait';
 
 /** What `queue()` has made of its options: connects the tasks, the broker and the runner. */
 export class App {
+    private static latest: App | undefined;
     readonly log = new Log();
     private opened: { broker: Broker; workOn: string[] } | undefined;
     private worker: { runner: Runner; working: Working } | undefined;
@@ -20,7 +22,15 @@ export class App {
     constructor(
         private readonly options: QueueOptions,
         private readonly settings: Settings,
-    ) {}
+    ) {
+        App.latest = this;
+    }
+
+    /** For what does not name a task: the id of a group, or an empty one. */
+    static current(): App {
+        if (App.latest) return App.latest;
+        throw new Error('[queue] there is no queue({ tasks: […] }) yet: call it in src/app/extensions/queue.ts');
+    }
 
     /** Throws if the broker or the worker is not valid. Until then nothing depends on where it runs. */
     open(): { broker: Broker; workOn: string[] } {
@@ -32,9 +42,13 @@ export class App {
         return (this.opened = { broker: opened, workOn });
     }
 
-    /** The queue of a task. The id of a group begins with the one it is in. */
-    queueOf(name: string, id: string): string | undefined {
-        return name === GROUP ? /^([^.]+)\./.exec(id)?.[1] : this.settings.tasks.get(name)?.queue;
+    queueOf(task: string): string | undefined {
+        return this.settings.tasks.get(task)?.queue;
+    }
+
+    /** It begins with the queue, because nothing else says where to find a group. */
+    groupId(queue: string): string {
+        return `${queue}.${randomUUID()}`;
     }
 
     async add<R>(job: NewJob): Promise<Result<R>> {
@@ -90,7 +104,8 @@ export class App {
 
     /** `undefined` if there cannot be such a task. Ids come from URLs. */
     private locate(name: string, id: string) {
-        const queue = idProblem(id) ? undefined : this.queueOf(name, id);
+        if (idProblem(id)) return undefined;
+        const queue = name === GROUP ? /^([^.]+)\./.exec(id)?.[1] : this.queueOf(name);
         return queue !== undefined && this.settings.queues.has(queue) ? { queue, name, id } : undefined;
     }
 }

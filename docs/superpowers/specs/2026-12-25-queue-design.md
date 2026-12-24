@@ -222,6 +222,7 @@ Redis 7(ioredis 6.2.0 과 Node 24, ioredis 5.11.1 과 Node 20)과 PostgreSQL 16.
 | `chord` | 앞 작업이 하나라도 실패하면 마지막 작업은 실행되지 않고 바로 실패한다 | Celery 와 같다 |
 | `chain` 안의 `group` | 맨 앞에만 올 수 있다. 다른 자리면 바로 오류. 중간에 나눠야 하면 작업 안에서 `chord` 를 부른다 | BullMQ 의 작업은 다음 단계를 하나만 가질 수 있다 |
 | id | `chain`, `group`, `chord` 에는 직접 정할 수 없다. 여러 서버에서 한 번만 만들려면 id 를 준 `once` 작업 하나가 안에서 만든다([주기 작업](#주기-작업)) | 단계마다 기록이 지워지는 때가 달라, 같은 id 를 다시 쓰면 어디까지 새로 실행할지 분명하지 않다 |
+| 크기 | 이어지는 단계는 500개, 한 번에 넣는 작업은 모두 합쳐 1만 개까지. 넘으면 바로 오류. 넣는 제한 시간은 5초에 단계마다 5ms 를 더한다 | 전부 한 번에 넣기 때문이다. PostgreSQL 은 개수의 제곱에 비례해 느려진다(2천 개 1초, 1만 개 10초). 더 많으면 작업 안에서 나눠 넣는다 |
 | 취소 | 통째로만 한다. 한 작업이라도 실행 중이면 아무것도 지우지 않는다. 다음 단계가 있는 작업 하나만 취소하거나 기록을 지우려 하면 오류 | 앞 단계만 지우면 다음 단계가 그 결과 없이 실행된다 |
 
 ## 공개 API
@@ -256,7 +257,7 @@ Redis 7(ioredis 6.2.0 과 Node 24, ioredis 5.11.1 과 Node 20)과 PostgreSQL 16.
 앞 단계를 기다리는 동안 `progress` 는 그 단계들의 `{ done, failed, total }` 이다.
 앞 단계가 실패해서 실행되지 못한 작업의 `error` 에는 처음 실패한 작업의 이름과 이유를 적는다. BullMQ 는 바로 앞 작업의 번호만 알려 주므로 따라가서 찾는다.
 
-`chain(…)`, `chord(앞 작업들, 마지막)`, `group([…])` 에는 `delay()` 가 있다. `chain` 과 `chord` 는 마지막 작업의 객체를, `group` 은 묶음 전체의 객체를 돌려준다.
+`s(data)`, `chain(…)`, `chord(앞 작업들, 마지막)`, `group([…])` 은 모두 같은 종류의 객체(`Signature`)를 돌려주므로 서로 안에 넣을 수 있고, `delay()` 로 시작한다. `chain` 과 `chord` 는 마지막 작업의 객체를, `group` 은 묶음 전체의 객체를 돌려준다.
 `group` 의 `get()` 은 결과를 순서대로 담은 배열이고, 나중에 id 로 찾을 때는 `group.asyncResult(id)` 를 쓴다. 빈 `group` 은 바로 성공하고 결과는 `[]` 다.
 
 `queue(options)`: `tasks`(필수), `broker`, `worker`, `queues: { [이름]: { concurrency = 5, rateLimit?: { max, per } } }`, `keep: { completed, failed }`, `namespace`.

@@ -21,6 +21,9 @@ import { RedisLink } from './redis';
 /** The pause before a call is repeated. */
 const AGAIN_MS = 50;
 
+/** What a broker may take for each step of a big group. PostgreSQL on a small computer needs about half a millisecond. */
+const STEP_MS = 5;
+
 const NO_ANSWER = new Error('no answer in time');
 
 /** What BullMQ needs for adding and asking. The queues are found by their names without the namespace. */
@@ -35,6 +38,16 @@ export interface Marks {
     readonly noData?: true;
     /** Nothing comes before it, so nobody has to ask for results. That makes a small task a fifth faster. */
     readonly first?: true;
+}
+
+/** What the error of a call says, and what it may take. */
+interface Call {
+    readonly failed: string;
+    /** If the connection was lost before the answer came. */
+    readonly unknown?: string;
+    readonly taskId?: string;
+    /** For an answer that needs time even if the broker is well. */
+    readonly extraMs?: number;
 }
 
 interface Found {
@@ -69,8 +82,9 @@ export class BullBroker implements Broker {
 
     async add(job: NewJob): Promise<void> {
         const title = `${job.name} (${job.id})`;
-        const unknown = `it is not known whether ${title} was added`;
-        await this.call([`${title} was not added`, unknown, job.id], async (opened) => {
+        const texts = { failed: `${title} was not added`, unknown: `it is not known whether ${title} was added`, taskId: job.id };
+        const extraMs = STEP_MS * countBefore(job);
+        await this.call({ ...texts, extraMs }, async (opened) => {
             if (!job.mayExist) return this.insert(opened, job);
             const found = await this.load(opened, job);
             if (!found) return this.insert(opened, job); // does nothing if another process was faster
@@ -80,7 +94,7 @@ export class BullBroker implements Broker {
     }
 
     async find(ref: JobRef): Promise<TaskStatus | null> {
-        return this.call([`the status of ${ref.name} (${ref.id}) is not available`], async (opened) => {
+        return this.call({ failed: `the status of ${ref.name} (${ref.id}) is not available` }, async (opened) => {
             const found = await this.load(opened, ref);
             return found && !found.expired ? statusOf(found) : null;
         });
@@ -89,7 +103,8 @@ export class BullBroker implements Broker {
     async remove(ref: JobRef, which: 'waiting' | 'ended'): Promise<boolean> {
         const title = `${ref.name} (${ref.id})`;
         let tried = false; // and the answer was lost
-        const removed = await this.call([`${title} was not removed`, `it is not known whether ${title} was removed`], async (opened) => {
+        const texts = { failed: `${title} was not removed`, unknown: `it is not known whether ${title} was removed` };
+        const removed = await this.call(texts, async (opened) => {
             const found = await this.load(opened, ref);
             if (!found || found.expired) return tried;
             if (found.job.parentKey) return 'step';
@@ -103,7 +118,7 @@ export class BullBroker implements Broker {
     }
 
     async counts(queue: string): Promise<QueueCounts> {
-        return this.call(['the tasks cannot be counted'], async ({ queues }) => {
+        return this.call({ failed: 'the tasks cannot be counted' }, async ({ queues }) => {
             const counts = await queues.get(queue)!.getJobCounts('waiting', 'prioritized', 'active', 'delayed', 'failed');
             const { waiting = 0, prioritized = 0, active = 0, delayed = 0, failed = 0 } = counts;
             return { waiting: waiting + prioritized, active, delayed, failed };
@@ -111,7 +126,7 @@ export class BullBroker implements Broker {
     }
 
     async queues(): Promise<Queue[]> {
-        return this.call(['the queues are not available'], async ({ queues }) => [...queues.values()]);
+        return this.call({ failed: 'the queues are not available' }, async ({ queues }) => [...queues.values()]);
     }
 
     work(queues: string[], run: (job: ActiveJob) => Promise<Verdict>): Working {
@@ -151,16 +166,18 @@ export class BullBroker implements Broker {
         }
     }
 
-    /** Make a call, and repeat it while the broker is away, for `TIMING.callMs` in all. The texts are for the error. */
-    private async call<T>([failed, unknown = failed, taskId]: [string, string?, string?], attempt: (opened: Opened) => Promise<T>): Promise<T> {
+    /** Make a call, and repeat it while the broker is away, for `TIMING.callMs` in all. */
+    private async call<T>({ failed, unknown = failed, taskId, extraMs = 0 }: Call, attempt: (opened: Opened) => Promise<T>): Promise<T> {
         const link = this.connection();
-        const end = performance.now() + TIMING.callMs;
-        const left = () => end - performance.now();
+        const start = performance.now();
+        let limitMs: number = TIMING.callMs;
+        const left = () => start + limitMs - performance.now();
         let mayHaveWorked = false;
         let last: { reason: string; cause: Error } | undefined;
         this.connect();
         while (left() > 0) {
             if (this.opened && (await within(left(), link.usable()))) {
+                limitMs = TIMING.callMs + extraMs;
                 try {
                     const answer = await within(left(), attempt(this.opened).then((value) => ({ value })));
                     if (answer) return answer.value;
@@ -240,6 +257,8 @@ export class BullBroker implements Broker {
         return namespace ? `${namespace}.${queue}` : queue;
     }
 }
+
+const countBefore = ({ before }: NewJob): number => before.reduce((sum, step) => sum + 1 + countBefore(step), 0);
 
 const STATES: Record<string, TaskState | undefined> = { completed: 'success', failed: 'failure', active: 'started' };
 

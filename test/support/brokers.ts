@@ -1,5 +1,6 @@
 import { queue } from '../../src';
 import type { QueueExtension, QueueOptions, Task } from '../../src';
+import { TIMING } from '../../src/timing';
 import { init } from './log';
 import type { RecordingLog } from './log';
 
@@ -7,6 +8,9 @@ export interface TestBroker {
     name: 'memory' | 'redis' | 'postgres';
     url: string;
 }
+
+/** Every test opens pools of its own, and PostgreSQL takes a hundred connections. */
+TIMING.idleMs = 200;
 
 const URLS = { memory: 'memory', redis: process.env.REDIS_URL, postgres: process.env.POSTGRES_URL };
 

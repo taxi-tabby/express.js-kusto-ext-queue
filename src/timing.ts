@@ -8,6 +8,8 @@ export const TIMING = {
     callMs: 5 * SECOND,
     /** A connection on which an answer takes longer than this is dropped. Workers wait up to 10 seconds for a task. */
     silenceMs: 15 * SECOND,
+    /** How long a connection to PostgreSQL is kept that nobody needs. */
+    idleMs: 10 * SECOND,
     /** How long a worker that no longer answers keeps its tasks, and how often the others look for such tasks. */
     lockMs: 30 * SECOND,
     stalledCheckMs: 15 * SECOND,
