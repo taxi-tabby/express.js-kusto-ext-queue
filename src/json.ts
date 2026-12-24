@@ -66,7 +66,7 @@ function lookAtObject(value: object, parents: object[]): Problem | null {
     const prototype = Object.getPrototypeOf(value);
     // A plain object can come from another realm, so its prototype is any that has none itself.
     if (prototype !== null && Object.getPrototypeOf(prototype) !== null) {
-        const kind = String(prototype.constructor?.name || 'class instance');
+        const kind = value instanceof Date ? 'Date' : String(prototype.constructor?.name || 'class instance');
         return lost(`a ${kind}`, kind, 'a plain object');
     }
     for (const [key, item] of Object.entries(value)) {
