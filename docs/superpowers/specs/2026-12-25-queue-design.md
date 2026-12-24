@@ -111,8 +111,8 @@ Python 워커가 필요해지면 BullMQ 의 Python 판을 붙일 길은 남는�
 
 ## 확인한 사실
 
-BullMQ 6.9.1, Node 24, Windows, 로컬 PostgreSQL 19 에서 직접 돌렸다. **Redis 는 이 컴퓨터에 없어 연결이 안 될 때의 동작만 봤다.**
-나머지 Redis 동작은 코드로만 읽었고, 구현의 첫 단계에서 CI 의 실제 Redis 로 확인한다.
+BullMQ 6.9.1 로 직접 돌렸다: Windows 의 PostgreSQL 19(Node 24), 그리고 구현의 첫 단계에서 GitHub CI(Linux)의
+Redis 7(ioredis 6.2.0 과 Node 24, ioredis 5.11.1 과 Node 20)과 PostgreSQL 16. 달리 적지 않은 것은 두 브로커에서 같았다.
 
 ### 기본 동작
 
@@ -142,8 +142,10 @@ BullMQ 6.9.1, Node 24, Windows, 로컬 PostgreSQL 19 에서 직접 돌렸다. **
   기록이 도착하기 전과 후에 끊은 네 경우 모두 한 번만 실행되고 완료로 남았다.
 - DB 가 5초, 20초, 34초 꺼진 사이에 끝난 작업도 돌아온 뒤 0.3초에서 1.4초 만에 완료로 기록됐다(1초마다 다시 기록하게 했을 때. 기본값이면 약 11초).
   잠금(30초)이 풀린 뒤 다른 워커가 먼저 가져가면 한 번 더 실행될 수 있다.
-- DB 나 표가 없을 때 만든 BullMQ 객체는 DB 가 돌아와도 살아나지 않는다. 같은 풀로 다시 만들면 된다.
+- DB 나 표가 없을 때 만든 BullMQ 객체는 DB 가 돌아와도 살아나지 않는다. 같은 풀로 다시 만들면 된다. Redis 에서는 저절로 살아난다.
 - 연결이 끊겨 답을 못 받은 뒤 **같은 id 로 다시 넣어도 안전하다.** 작업 하나도, 이어 실행도, 같은 묶음을 30곳에서 동시에 넣어도 각각 한 번만 실행됐다.
+- Redis 가 읽기 전용으로 바뀐 사이에 끝난 작업은 쓰기가 돌아온 뒤 0.1초 만에 완료로 기록됐다. 그동안 넣으면 `READONLY` 오류를 바로 받고, 그 작업은 나중에도 들어가지 않는다.
+- Redis 연결이 없을 때 부른 `add()` 는 나중에 연결되면 몰래 들어간다. 그래서 연결이 준비된 것을 먼저 확인해야 한다.
 - PostgreSQL 이 연결을 거절하면 `add()` 가 바로 실패한다. Redis 에 연결할 수 없으면 `add()` 는 끝나지 않는다(`enableOfflineQueue: false` 여도 같다).
   주소가 아예 응답하지 않으면 PostgreSQL 도 기다리기만 한다. `connectionTimeoutMillis` 와 "연결이 준비됐는지 먼저 묻기"로 둘 다 5초에 끊긴다.
 - 실행 도중 워커가 죽은 작업은 다시 받을 때 `stalledCounter` 가 1 이다. 그래서 `once` 작업을 실행하지 않고 실패로 끝낼 수 있다.
@@ -153,12 +155,12 @@ BullMQ 6.9.1, Node 24, Windows, 로컬 PostgreSQL 19 에서 직접 돌렸다. **
 
 - 여러 작업을 한꺼번에 넣는 `FlowProducer.addBulk` 는 DB 가 꺼져 있어도 성공한 것처럼 돌아온다. `add` 는 오류를 던진다.
 - 오래된 기록은 같은 큐의 다른 작업이 같은 방식(완료 또는 실패)으로 끝날 때에만 지워진다. 직접 `clean()` 으로 청소하면, 기다리는 다음 단계가 받을 결과까지 사라진다(PostgreSQL).
-- 돌려놓은 작업은 PostgreSQL 에서 줄 맨 뒤로 간다. `changePriority({ priority: 0, lifo: true })` 를 이어 부르면 맨 앞으로 온다.
+- 돌려놓은 작업은 PostgreSQL 에서 줄 맨 뒤로 간다. `changePriority({ priority: 0, lifo: true })` 를 이어 부르면 맨 앞으로 온다. Redis 는 처음부터 맨 앞이고, 불러도 같다.
 - 이어 실행의 앞 단계만 지우면 다음 단계가 그 결과 없이 실행된다.
 - `bigint` 나 순환 구조를 돌려주면 이미 끝난 일을 실패로 보고 다시 실행한다. `Date` 는 말없이 문자열이 된다.
 - `pg.Pool` 을 넘기면 스키마는 늘 `bullmq` 다. 다른 이름을 쓸 수 없다.
-- PostgreSQL 은 값을 `jsonb` 로 저장한다. NUL 문자나 반쪽 서로게이트가 든 문자열을 거절하는데, 결과에 들어 있으면 이미 끝난 일을 다시 실행한다. 객체의 키 순서도 유지되지 않는다.
-- `worker.pause()` 를 부른 뒤에도 작업이 넘어온다(36개 중 6개). 멈추는 중에 받은 작업은 바로 돌려놓아야 한다.
+- PostgreSQL 은 값을 `jsonb` 로 저장한다. NUL 문자나 반쪽 서로게이트가 든 문자열을 거절하는데(Redis 는 받는다), 결과에 들어 있으면 이미 끝난 일을 다시 실행한다. 객체의 키 순서도 유지되지 않는다.
+- `worker.pause()` 를 부른 뒤에도 작업이 넘어온다(36개 중 6개에서 8개). 멈추는 중에 받은 작업은 바로 돌려놓아야 한다.
 - `await` 없이 여러 번 부른 `updateProgress` 는 PostgreSQL 에서 순서가 뒤바뀐다(1부터 8까지 부르면 2, 4, 7 등이 남았다).
 - 표가 이미 있어도 `CREATE` 권한이 없는 계정으로는 `runMigrations` 가 실패한다. 표를 쓸 권한만 있으면 나머지는 모두 동작한다.
 
@@ -322,7 +324,6 @@ export const startReport = defineTask({
 
 ## 테스트
 
-- 첫 단계: "확인한 사실" 의 시험을 CI 의 Redis 7 과 PostgreSQL 16 에 그대로 돌린다. 다른 결과가 나오면 설계부터 고친다.
 - 브로커 계약 테스트 하나를 메모리, Redis 7, PostgreSQL 16 에 똑같이 돌린다. 저장소의 CI(Linux, Node 20·22·24·26)가 실제 서버로 돌린다.
 - 장애: 워커 프로세스 강제 종료, 브로커가 처음부터 없을 때와 도중에 꺼졌다 켜질 때, 넣는 순간과 완료를 기록하는 순간의 연결 끊김,
   Redis 가 읽기 전용으로 바뀔 때, 오류를 받은 작업이 나중에 몰래 들어가지 않는지.
@@ -341,11 +342,11 @@ export const startReport = defineTask({
 - **풀:** `options: '-c search_path=bullmq'`, `connectionTimeoutMillis: 5000`, `setMaxListeners(0)`(큐가 많으면 경고가 뜬다). 표는 `runMigrations(client, 'bullmq')`.
 - **연결 오류:** 풀의 `query` 만 감싼다. `pg` 의 `DatabaseError` 이고 SQLSTATE 가 08, 40, 53, 57, 58 로 시작하지 않으며 25006 도 아니면 그대로 던지고,
   나머지는 모두 `new ConnectionClosedError(메시지, 원인)` 으로 바꾼다. 워커에는 `runRetryDelay: 1000`.
-- **Redis (아직 돌려 보지 않음):** 넣는 연결은 `enableOfflineQueue: false`, `autoResendUnfulfilledCommands: false`. 처리하는 연결은 `maxRetriesPerRequest: null`.
-  둘 다 `reconnectOnError` 에서 `READONLY` 오류면 2 를 돌려준다(다시 연결하고 그 명령을 다시 보낸다).
+- **Redis:** 넣는 연결은 `enableOfflineQueue: false`, `maxRetriesPerRequest: 0`(끊기면 기다리던 명령이 바로 오류가 된다). 처리하는 연결은 `maxRetriesPerRequest: null`.
+  둘 다 `reconnectOnError` 에서 `READONLY` 오류면 2 를 돌려준다(다시 연결하고 그 명령을 다시 보낸다). 넣는 쪽 객체에 `skipVersionCheck: true` 를 주면 콘솔 경고가 사라진다.
 - **되돌리기:** `await job.moveToWait(token); await job.changePriority({ priority: 0, lifo: true }); throw new WaitingError();`
 - **모르는 작업:** `await job.moveToDelayed(시각, token); throw new DelayedError();` 시도 횟수는 그대로고 `attemptsStarted` 만 는다.
-- **대기 시간:** 작업에 `backoff: { type: 'custom' }`, 워커에 `settings.backoffStrategy(attemptsMade, type, err)`.
+- **대기 시간과 횟수:** 던지기 직전에 `job.opts.attempts = job.attemptsMade + 2`, `job.opts.backoff = { type: 'fixed', delay }` 로 바꾸면 그대로 따른다. 저장되지는 않는다. 끝내려면 `UnrecoverableError` 를 던진다.
 - **이어 실행:** `FlowProducer.add` 하나로 넣는다. 단계에는 `failParentOnFailure`, `group` 의 작업에는 `ignoreDependencyOnFailure` 를 준다.
   순서는 id 끝의 번호로 맞춘다. 결과는 `getChildrenValues()`, 실패는 `getIgnoredChildrenFailures()`, 개수는 `getDependenciesCount()`.
 - **실패의 근원:** 이어 실행이 실패하면 `failedReason` 이 `child <큐>:<id> failed` 다. 이 모양이 아닌 이유가 나올 때까지 따라간다.
