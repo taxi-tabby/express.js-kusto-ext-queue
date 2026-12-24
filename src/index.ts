@@ -1,1 +1,24 @@
-export type { KustoExtension, KustoRouterContext, KustoExtensionInitContext, KustoExtensionBuildContext, KustoLog } from './types';
+export { defineTask } from './defineTask';
+export { BrokerError, NoRetry, ResultError, Retry } from './errors';
+export { queue } from './queueExtension';
+export type { QueueExtension } from './queueExtension';
+export type {
+    ApplyOptions,
+    Duration,
+    KustoExtension,
+    KustoExtensionBuildContext,
+    KustoExtensionInitContext,
+    KustoLog,
+    KustoRouterContext,
+    QueueCounts,
+    QueueOptions,
+    QueueSettings,
+    Signature,
+    Task,
+    TaskContext,
+    TaskLog,
+    TaskOptions,
+    TaskResult,
+    TaskState,
+    TaskStatus,
+} from './types';
