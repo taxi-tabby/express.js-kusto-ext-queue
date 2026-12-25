@@ -64,15 +64,17 @@ export function outages(broker: TestBroker): void {
         await line.proxy.up();
     });
 
-    test('a worker that BullMQ refuses to make is made later', async () => {
+    test('a worker that BullMQ refuses to make is made later, and leaves no connection open', async () => {
         const { stalledCheckMs } = TIMING;
         TIMING.stalledCheckMs = 0;
         const { work } = recorder();
-        const { log } = start([work]);
+        const { extension, log } = start([work], { broker: line.url });
         await until(() => log.at('Error').length > 0);
         expect(log.at('Error')).toEqual([expect.stringMatching(/ trying again: stalledInterval must be greater than 0$/)]);
         TIMING.stalledCheckMs = stalledCheckMs;
         await expect((await work.delay('it')).get(patience)).resolves.toBe('did it');
+        await extension.stop();
+        await until(() => line.proxy.connections <= 1); // the one for adding stays
     });
 
     test('a task that reports its progress goes on while the broker is away', async () => {

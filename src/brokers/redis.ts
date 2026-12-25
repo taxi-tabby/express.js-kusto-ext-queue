@@ -208,6 +208,7 @@ export class RedisLink implements Link {
 
 /** What `ioredis` does not show. */
 interface Hidden {
+    connector?: { stream?: unknown };
     reconnectTimeout?: NodeJS.Timeout;
     socketTimeoutTimer?: NodeJS.Timeout;
     flushQueue?(error: Error): void;
@@ -235,16 +236,17 @@ function endCleanly(redis: Redis): void {
     const hidden = redis as unknown as Hidden;
     const { disconnect } = redis;
     redis.disconnect = (reconnect) => {
-        if (redis.status === 'end') return; // `ioredis` would wait half a second for the end of what has ended
         if (redis.status !== 'reconnecting' || reconnect) return disconnect.call(redis, reconnect);
-        // The same, and before version 6.2 it would not tell anybody that this is the end.
+        // Before version 6.2 it would not tell anybody that this is the end.
         clearTimeout(hidden.reconnectTimeout);
         redis.status = 'end';
         process.nextTick(() => redis.emit('end'));
         hidden.flushQueue?.(new Error(CLOSED));
     };
-    // Before version 6 it goes on waiting for data, for as long as `socketTimeout`, and then ends the connection that came next.
     redis.on('close', () => {
+        // Or `disconnect()` would wait half a second for the end of what has ended.
+        if (hidden.connector) hidden.connector.stream = undefined;
+        // Before version 6 it goes on waiting for data, for as long as `socketTimeout`, and then ends the connection that came next.
         clearTimeout(hidden.socketTimeoutTimer);
         hidden.socketTimeoutTimer = undefined;
     });

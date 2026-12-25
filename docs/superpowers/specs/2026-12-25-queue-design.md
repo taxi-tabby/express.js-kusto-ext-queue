@@ -368,7 +368,8 @@ export const startReport = defineTask({
   넣는 쪽은 다음 시도 전에 스스로 다시 연결한다. 넣는 쪽 객체에 `skipVersionCheck: true` 를 주면 콘솔 경고가 사라진다.
 - **Redis 의 닫기:** 워커가 멈추면 BullMQ 는 작업을 기다리던 연결을 닫은 뒤에 다시 열 때가 있고, 그것은 아무도 닫지 않는다. 그래서 닫힌 워커의 연결은 다시 연결하지 못하게 한다.
   응답이 없는 서버에는 `disconnectTimeout`(500ms) 만큼만 기다린다. 프로세스는 그 뒤에야 끝날 수 있다.
-  이미 끝났거나 다시 연결하려고 기다리는 연결에 `disconnect()` 를 부르면 `ioredis` 는 끝날 것이 없는데도 이 시간을 다 기다린다. 그래서 그때는 부르지 않고 직접 끝낸다.
+  `ioredis` 는 닫힌 소켓을 새 소켓이 생길 때까지 들고 있다. 그사이 `disconnect()` 를 부르면 이미 끝난 소켓이 끝나기를 이 시간만큼 기다린다(BullMQ 는 워커를 닫으면서 연결을 다시 열기도 한다).
+  그래서 닫힐 때 `connector.stream` 을 비운다. 다시 연결하려고 기다리는 연결은 6.2 전까지 끝났다고 알리지 않으므로 직접 끝낸다.
   `ioredis` 5 는 끊긴 뒤에도 `socketTimeout` 의 타이머를 남긴다. 프로세스가 15초 늦게 끝나고, 그사이 새로 한 연결이 끊긴다. 연결이 닫힐 때 직접 지운다.
 - **Redis 의 첫 연결:** 넣는 연결은 `lazyConnect` 로 만들어 `connect()` 를 한 번씩 부른다. 한 번 열린 뒤에만, 그리고 누가 쓰는 동안에만 `retryStrategy` 가 스스로 다시 연결한다.
   `ioredis` 5.4 는 비밀번호가 틀려도 잠깐 `ready` 가 된다. 그래서 `INFO` 의 답까지 받아야 연결된 것으로 본다.
@@ -388,6 +389,7 @@ export const startReport = defineTask({
   `close(true)` 뒤에는 아무것도 기록하지 않으므로 남은 작업은 잠금이 풀린 뒤 다른 워커가 받는다.
 - **조용한 재시도:** 기록하다 만난 연결 오류를 BullMQ 는 `error` 이벤트 없이 되풀이한다. 그래서 풀과 연결에서 직접 듣고 로그로 알린다.
 - **워커의 주 반복:** `autorun: false` 로 만들어 `run()` 을 기다린다. 멈추지 않았는데 끝나거나 거절되면 그 워커는 죽은 것이므로 새로 만든다.
+  `new Worker` 는 옵션을 확인하기 전에 연결부터 연다. 옵션을 거절하면 그 연결은 아무도 닫지 않으므로 직접 닫는다.
 - **실행하지 않고 실패하는 작업:** `job.deferredFailure` 에 이유가 있다(`child … failed`, `job stalled more than allowable limit`). `processJob` 전에 바꾸면 바꾼 글이 저장된다.
 - **묶음을 Redis 에 넣기:** `FlowProducer.add` 는 MULTI 의 답 가운데 맨 앞(뿌리) 것만 본다. 서버가 잊은 스크립트(`SCRIPT FLUSH`, 다른 서버로 바뀜, 7.4 부터는 다른 것에 밀려남)가 하나라도 있으면
   그 단계만 빠진 채 성공으로 돌아온다. 그래서 묶음을 넣기 전에 `SCRIPT EXISTS` 로 물어 없는 것을 올리고, 답을 모두 확인한다. PostgreSQL 은 함수 하나라서 전부 들어가거나 하나도 들어가지 않는다.

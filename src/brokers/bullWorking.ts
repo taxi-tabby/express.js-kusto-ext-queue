@@ -1,4 +1,4 @@
-import type { Job, Queue, Worker, WorkerOptions } from 'bullmq';
+import type { Job, Processor, Queue, Worker, WorkerOptions } from 'bullmq';
 import type { Settings } from '../definition';
 import { NoRetry } from '../errors';
 import type { Log } from '../log';
@@ -135,10 +135,9 @@ export class BullWorking implements Working {
             removeOnComplete: { age: Math.ceil(completedMs / 1000) },
             removeOnFail: { age: Math.ceil(failedMs / 1000) },
         };
-        const { Worker } = loadBullMQ();
         const connection = (this.connection ??= link.openWorking(names.size));
         const process = (job: Job, token?: string) => this.process(job, token!);
-        const worker = new Worker(names.get(queue)!, process, { ...options, ...connection.options }, link.backend) as Worker;
+        const worker = makeWorker(names.get(queue)!, process, { ...options, ...connection.options }, link.backend);
 
         const { processJob } = worker;
         worker.processJob = async (job, ...rest) => {
@@ -285,6 +284,21 @@ export class BullWorking implements Working {
     private async queueNamed(name: string): Promise<Queue | undefined> {
         const { queues } = await this.parts.opened;
         return [...queues.values()].find((queue) => queue.name === name);
+    }
+}
+
+/** BullMQ connects before it checks the options. If it then refuses them, nobody else would close that connection. */
+function makeWorker(name: string, process: Processor, options: WorkerOptions<any>, open: Link['backend']): Worker {
+    const { Worker } = loadBullMQ();
+    const opened: ReturnType<typeof open>[] = [];
+    try {
+        return new Worker(name, process, options, (...args) => {
+            opened.push(open(...args));
+            return opened[0];
+        }) as Worker;
+    } catch (error) {
+        for (const backend of opened) backend.close(true).catch(() => undefined);
+        throw error;
     }
 }
 
