@@ -73,6 +73,8 @@ export class BullBroker implements Broker {
     /** Shifts that have not ended, and calls that wait for an answer. */
     private shifts = 0;
     private calls = 0;
+    /** Somebody has the queues of BullMQ, and may use them at any time. */
+    private handedOut = false;
 
     constructor(
         private readonly broker: BrokerSettings,
@@ -130,7 +132,9 @@ export class BullBroker implements Broker {
     }
 
     async queues(): Promise<Queue[]> {
-        return this.call({ failed: 'the queues are not available' }, async ({ queues }) => [...queues.values()]);
+        const all = await this.call({ failed: 'the queues are not available' }, async ({ queues }) => [...queues.values()]);
+        this.handedOut = true;
+        return all;
     }
 
     work(queues: string[], run: (job: ActiveJob) => Promise<Verdict>): Working {
@@ -152,7 +156,7 @@ export class BullBroker implements Broker {
 
     private connection(): Link {
         const { broker, health, log } = this;
-        const lasting = () => this.opened !== undefined && this.needed();
+        const lasting = () => this.opened !== undefined && (this.needed() || this.handedOut);
         return (this.link ??= broker.kind === 'redis' ? new RedisLink(broker, health, log, lasting) : new PostgresLink(broker, health));
     }
 
@@ -252,9 +256,15 @@ export class BullBroker implements Broker {
     private replace(opened: Opened, job: NewJob): Promise<void> {
         const link = this.connection();
         return link.exclusively(`${this.fullName(job.queue)}:${storedId(job)}`, async () => {
-            const found = await this.load(opened, job);
-            if (found && !found.expired) return;
-            if (found) await link.remove(opened.queues.get(job.queue)!, storedId(job), 'ended'); // BullMQ can have done it in the meantime
+            const start = performance.now();
+            for (;;) {
+                const found = await this.load(opened, job);
+                if (found && !found.expired) return;
+                if (!found || (await link.remove(opened.queues.get(job.queue)!, storedId(job), 'ended'))) break;
+                // Somebody else is just removing it. As long as it is there, BullMQ leaves out the new task without an error.
+                if (performance.now() - start > TIMING.callMs / 2) throw new Error('its old record cannot be removed');
+                await pause(AGAIN_MS);
+            }
             await this.insert(opened, job);
         });
     }

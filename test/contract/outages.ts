@@ -8,6 +8,7 @@ import type { TestBroker } from '../support/brokers';
 import { init, printed } from '../support/log';
 
 const patience = { timeout: '15s' } as const;
+const usual = { ...TIMING };
 
 /** What happens while the broker is away. */
 export function outages(broker: TestBroker): void {
@@ -179,6 +180,37 @@ export function outages(broker: TestBroker): void {
         await line.proxy.up();
         await expect((await work.delay('next')).get(patience)).resolves.toBe('did next');
         expect(ran).toEqual(['first', 'next']);
+    });
+
+    test.each([
+        ['from the start', false],
+        ['after it was cut', true],
+    ])('a connection that is accepted but never answered %s is replaced', async (_when, wasThere) => {
+        Object.assign(TIMING, { callMs: 1000, silenceMs: 1500 });
+        const { work } = recorder();
+        const { extension, log } = open([work], { broker: line.url });
+        if (wasThere) await work.delay('first');
+        line.proxy.ignore(true);
+        const before = line.proxy.attempts;
+        extension.start();
+        TIMING.silenceMs = usual.silenceMs; // for the workers, which wait for tasks longer than that
+        await until(() => line.proxy.attempts > before);
+        await expect(work.delay('ignored')).rejects.toMatchObject({ name: 'BrokerError' });
+        line.proxy.ignore(false);
+        await until(() => work.delay('next').catch(() => undefined), 5000);
+        expect(log.at('Error')).toEqual([expect.stringMatching(/cannot be reached or does not work, trying again: .+/)]);
+    });
+
+    test('whoever has the queues of BullMQ can go on using them after the connection was lost', async () => {
+        const { work } = recorder();
+        const { extension } = open([work], { broker: line.url });
+        const [queue] = await extension.queues();
+        await expect(queue.getWaitingCount()).resolves.toBe(0);
+        await line.proxy.down();
+        await sleep(300);
+        await line.proxy.up();
+        await sleep(1500); // longer than between two attempts to connect
+        await expect(queue.getWaitingCount()).resolves.toBe(0);
     });
 
     test('a broker that no longer answers holds up nobody', async () => {

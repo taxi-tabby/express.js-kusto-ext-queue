@@ -252,7 +252,7 @@ Redis 7(ioredis 6.2.0 과 Node 24, ioredis 5.11.1 과 Node 20)과 PostgreSQL 16.
 | `status()` | `{ state, attempts, progress, result, error, enqueuedAt, startedAt, finishedAt }` 또는 `null` |
 | `get({ timeout })` | 끝날 때까지 기다려 결과를 돌려준다. 실패했거나, 없는 id 이거나, 시간이 지나면 던진다 |
 | `revoke()` | 지웠으면 `true`. 실행 중이거나 끝났거나 없으면 `false`. 다음 시도를 기다리는 작업은 지워진다 |
-| `forget()` | 끝난 작업의 기록을 지워 id 를 다시 쓸 수 있게 한다. 끝나지 않았으면 `false` |
+| `forget()` | 끝난 작업의 기록을 지워 id 를 다시 쓸 수 있게 한다. 앞의 것까지 모두 끝나지 않았으면 `false` |
 
 `state` 는 `pending`(예약과 앞 단계 대기 포함), `started`, `retry`, `success`, `failure`.
 앞 단계를 기다리는 동안 `progress` 는 그 단계들의 `{ done, failed, total }` 이다.
@@ -364,6 +364,7 @@ export const startReport = defineTask({
 - **연결 오류:** 풀의 `query` 도 거기서 바꾼다. `pg` 의 `DatabaseError` 이고 SQLSTATE 가 08, 40, 53, 57, 58 로 시작하지 않으며 25006 도 아니면 그대로 던지고,
   나머지는 모두 `new ConnectionClosedError(메시지, 원인)` 으로 바꾼다. 워커에는 `runRetryDelay: 1000`.
 - **Redis:** 넣는 연결은 `enableOfflineQueue: false`, `maxRetriesPerRequest: 0`(끊기면 기다리던 명령이 바로 오류가 된다). 처리하는 연결은 `maxRetriesPerRequest: null`.
+  BullMQ 는 객체마다 듣는 함수의 한도(`setMaxListeners`)를 조금씩 늘린다. 한도 없음을 뜻하는 0 이 그러면 3 이 되어 Node.js 가 경고하므로 `Infinity` 로 둔다.
   처리하는 쪽은 `reconnectOnError` 에서 지나갈 거절(`READONLY`, `LOADING`, `MASTERDOWN`, `NOREPLICAS`, `MISCONF` 등)이면 2 를 돌려준다(다시 연결하고 그 명령을 다시 보낸다).
   넣는 쪽은 다음 시도 전에 스스로 다시 연결한다. 넣는 쪽 객체에 `skipVersionCheck: true` 를 주면 콘솔 경고가 사라진다.
 - **Redis 의 닫기:** 워커가 멈추면 BullMQ 는 작업을 기다리던 연결을 닫은 뒤에 다시 열 때가 있고, 그것은 아무도 닫지 않는다. 그래서 닫힌 워커의 연결은 다시 연결하지 못하게 한다.
@@ -372,18 +373,25 @@ export const startReport = defineTask({
   그래서 닫힐 때 `connector.stream` 을 비운다. 다시 연결하려고 기다리는 연결은 6.2 전까지 끝났다고 알리지 않으므로 직접 끝낸다.
   `ioredis` 5 는 끊긴 뒤에도 `socketTimeout` 의 타이머를 남긴다. 프로세스가 15초 늦게 끝나고, 그사이 새로 한 연결이 끊긴다. 연결이 닫힐 때 직접 지운다.
 - **Redis 의 첫 연결:** 넣는 연결은 `lazyConnect` 로 만들어 `connect()` 를 한 번씩 부른다. 한 번 열린 뒤에만, 그리고 누가 쓰는 동안에만 `retryStrategy` 가 스스로 다시 연결한다.
+  `tasks.queues()` 를 받아 간 쪽은 언제 쓸지 알 수 없으므로, 그 뒤로는 늘 다시 연결한다. 그래도 프로세스가 끝나는 것은 막지 않는다.
   `ioredis` 5.4 는 비밀번호가 틀려도 잠깐 `ready` 가 된다. 그래서 `INFO` 의 답까지 받아야 연결된 것으로 본다.
 - **스크립트가 끝나는 때:** 넣는 연결의 소켓은 `unref()` 해 두고, 답을 기다리는 명령이 있는 동안에만 `ref()` 한다. 모든 명령이 지나는 `sendCommand` 에서 센다.
 - **조용해진 연결:** 끊겼다는 소식 없이 답만 오지 않는 연결은 15초 뒤에 버리고 새로 연결한다. Redis 는 `socketTimeout`(`ioredis` 5.4.2 부터 안정적), PostgreSQL 은 질의마다 주는
   `query_timeout`(`pg` 8.13 부터). 없으면 운영체제가 알아챌 때까지 약 15분 동안 완료를 기록하지 못하고, 그사이 다른 워커가 같은 작업을 다시 실행한다.
+  넣는 연결과 첫 응답에도, 익스텐션이 직접 보내는 질의에도 건다. 뒤의 서버가 꺼진 프록시는 연결은 받고 아무 답도 하지 않는다. 마이그레이션만은 오래 걸릴 수 있어 걸지 않는다.
 - **빌려준 연결의 오류:** `pg.Pool` 은 빌려준 동안 그 연결의 `error` 를 듣지 않는다. 아무도 듣지 않으면 프로세스가 죽으므로, 연결될 때마다 듣는 이를 붙인다.
 - **오류에 붙는 비밀번호:** `ioredis` 는 6.1 전까지 거절된 `AUTH` 명령을 인자까지 오류에 붙인다(`error.command`). 호출한 쪽에 넘기기 전에 뗀다.
 - **되돌리기:** `await job.moveToWait(token); await job.changePriority({ priority: 0, lifo: true }); throw new WaitingError();`
 - **모르는 작업:** `await job.moveToDelayed(시각, token); throw new DelayedError();` 시도 횟수는 그대로고 `attemptsStarted` 만 는다.
-  이 수에는 `stop()` 이 되돌린 시작도 들어 있다. 그래서 처음 받은 시각을 작업의 로그에 적어 두고 거기서부터 하루를 잰다. 시도마다 새로 적으므로, 실패한 뒤 사람이 다시 실행하면 다시 하루를 기다린다.
+  이 수에는 `stop()` 이 되돌린 시작도, 앞 시도의 시작도 들어 있다. 그래서 처음 받은 시각과 그때의 수를 작업의 로그에 적어 두고 거기서부터 하루와 횟수를 잰다.
+  시도마다 새로 적으므로, 실패한 뒤 사람이 다시 실행하면 다시 하루를 기다린다.
 - **지우기:** BullMQ 의 `remove()` 는 상태를 보지 않는다. 물어본 뒤에 실행돼 끝난 작업의 기록까지 지운다. 그래서 상태를 지우는 순간에 함께 확인한다.
   Redis 에서는 `removeJob` 스크립트 앞에 확인을 붙인 것을 따로 등록한다. PostgreSQL 에서는 앞 단계까지 모두 `FOR UPDATE SKIP LOCKED` 로 잡고, 하나라도 못 잡으면(시작되거나 기록되는 중이다) 지우지 않는다.
   기다리지 않으므로 서로 맞물려 멈추는 일이 없다.
+- **일찍 실패한 묶음 지우기:** `chord` 는 하나가 실패하면 바로 실패하지만 나머지는 계속 돈다. BullMQ 는 끝나지 않은 앞 단계 쪽으로만 잠금을 찾으므로, 실패한 `chord` 아래에서 도는 작업을 보지 못하고 지운다.
+  그래서 끝까지 내려가며 직접 본다. `forget()` 은 앞의 것까지 모두 끝났을 때만, `revoke()` 는 아무 깊이에서도 도는 것이 없을 때만 지운다.
+- **같은 id 다시 쓰기:** 기간이 지난 기록을 지우고 넣는다. 다른 프로세스가 마침 그것을 지우는 중이면 못 지우는데, 그대로 넣으면 BullMQ 는 id 가 있다고 보고 오류 없이 넣지 않는다.
+  그래서 없어질 때까지 다시 본다. 2.5초가 지나면 넣지 못했다는 오류를 낸다.
 - **멈추기:** `worker.close()` 를 부르지 않는다. 닫히기 시작한 워커는 기록에 실패해도 다시 하지 않고, 연결 오류를 작업의 실패로 적는다.
   `worker.pause()` 로 새 작업만 막고(브로커가 없으면 끝나지 않으므로 기다리지 않는다), 공개 메서드 `processJob` 을 감싸 기록까지 끝난 것을 센 뒤 `close(true)` 로 닫는다.
   `close(true)` 뒤에는 아무것도 기록하지 않으므로 남은 작업은 잠금이 풀린 뒤 다른 워커가 받는다.

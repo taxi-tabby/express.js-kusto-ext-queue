@@ -1,5 +1,7 @@
 import { defineTask } from '../../src';
 import type { TaskOptions } from '../../src';
+import { PostgresLink } from '../../src/brokers/postgres';
+import { RedisLink } from '../../src/brokers/redis';
 import { TIMING } from '../../src/timing';
 import { gate, sleep, until, workbench } from '../support/brokers';
 import type { TestBroker } from '../support/brokers';
@@ -52,12 +54,11 @@ export function records(broker: TestBroker): void {
         test('count as gone after `keep`, and the id can be used again', async () => {
             const ran: string[] = [];
             const work = named('work', (_data, { id }) => { ran.push(id); if (id === 'fails') throw new Error('no'); }); // prettier-ignore
-            start([work], { keep: { completed: '1s', failed: '1s' } });
+            start([work], { keep: { completed: '2s', failed: '2s' } });
             const check = async (id: string) => {
                 await (await work.applyAsync(undefined, { id })).get(patience).catch(() => undefined);
                 await expect(work.asyncResult(id).status()).resolves.not.toBeNull();
-                await sleep(1100);
-                await expect(work.asyncResult(id).status()).resolves.toBeNull();
+                await until(async () => !(await work.asyncResult(id).status()), 4000);
                 // Many at once, because each of them has to replace the old record.
                 await Promise.all(Array.from({ length: 10 }, () => work.applyAsync(undefined, { id })));
                 await work.asyncResult(id).get(patience).catch(() => undefined);
@@ -81,20 +82,23 @@ export function records(broker: TestBroker): void {
         });
 
         test('that have expired may be removed by somebody else at the moment in which the id is used again', async () => {
-            const { Job } = jest.requireActual<typeof import('bullmq')>('bullmq');
-            const { remove } = Job.prototype;
             let ran = 0;
             const work = named('work', () => void ran++);
             start([work], { keep: { completed: '1s' } });
-            await (await work.applyAsync(undefined, { id: 'x' })).get(patience);
-            await sleep(1100);
-            const both = jest.spyOn(Job.prototype, 'remove').mockImplementationOnce(async function (this: any) {
-                await remove.call(this);
-                await remove.call(this);
+            const first = await work.applyAsync(undefined, { id: 'x' });
+            await until(async () => ran === 1 && !(await first.status()));
+            const answers: boolean[] = [];
+            const spies = [RedisLink, PostgresLink].map(({ prototype }) => {
+                const { remove } = prototype;
+                return jest.spyOn(prototype, 'remove').mockImplementationOnce(async function (this: any, ...args) {
+                    for (let n = 0; n < 2; n++) answers.push(await remove.apply(this, args));
+                    return answers[1];
+                });
             });
-            await (await work.applyAsync(undefined, { id: 'x' })).get(patience);
-            both.mockRestore();
-            expect(ran).toBe(2);
+            await work.applyAsync(undefined, { id: 'x' });
+            for (const spy of spies) spy.mockRestore();
+            await until(() => ran === 2);
+            expect(answers).toEqual(broker.name === 'memory' ? [] : [true, false]);
         });
 
         test('can be removed with forget(), but only after the end', async () => {
@@ -146,6 +150,18 @@ export function records(broker: TestBroker): void {
         await expect(running.revoke()).resolves.toBe(false);
         await expect(running.status()).resolves.toMatchObject({ state: 'success' });
         expect(ran).toEqual(['failing', 'running']);
+    });
+
+    test('of those who remove a task at the same time only one hears that it was there', async () => {
+        const work = named('work', () => null);
+        const { extension } = open([work]);
+        const result = await work.delay();
+        const atOnce = async (ask: () => Promise<boolean>) => (await Promise.all(Array.from({ length: 5 }, ask))).filter(Boolean).length;
+        await expect(atOnce(() => result.revoke())).resolves.toBe(1);
+        extension.start();
+        const next = await work.delay();
+        await next.get(patience);
+        await expect(atOnce(() => next.forget())).resolves.toBe(1);
     });
 
     describe('queues', () => {

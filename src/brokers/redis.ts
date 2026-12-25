@@ -19,12 +19,28 @@ const CLOSED = 'Connection is closed.';
 const TEMPORARY = /(^|-)(READONLY|LOADING|MASTERDOWN|CLUSTERDOWN|TRYAGAIN|BUSY|NOREPLICAS|MISCONF)\b/;
 
 /**
- * In front of the script with which BullMQ removes a job: only if it is in one of the states, which BullMQ does not check.
- * What was waiting a moment ago can have ended since, and the other way round.
+ * In front of the script with which BullMQ removes a job: only if it is there and in one of the states, which BullMQ does
+ * not check. What was waiting a moment ago can have ended since, and the other way round. BullMQ looks for locks, but not
+ * behind a step that has ended: a chord fails while others in it are still running, or have not even begun.
  */
 const REMOVE_ONLY = `
-local ended = redis.call('ZSCORE', ARGV[3] .. 'completed', ARGV[1]) or redis.call('ZSCORE', ARGV[3] .. 'failed', ARGV[1])
-if (ended ~= false) ~= (ARGV[4] == 'ended') then
+local score = redis.call('ZSCORE', ARGV[3] .. 'completed', ARGV[1]) or redis.call('ZSCORE', ARGV[3] .. 'failed', ARGV[1])
+local function isInUse(job)
+    local open = redis.call('SMEMBERS', job .. ':dependencies')
+    if redis.call('EXISTS', job .. ':lock') == 1 or (score and #open > 0) then
+        return true
+    end
+    local done, ignored = redis.call('HKEYS', job .. ':processed'), redis.call('HKEYS', job .. ':failed')
+    for _, steps in ipairs({ open, done, ignored, redis.call('ZRANGE', job .. ':unsuccessful', 0, -1) }) do
+        for _, step in ipairs(steps) do
+            if isInUse(step) then
+                return true
+            end
+        end
+    end
+    return false
+end
+if redis.call('EXISTS', KEYS[1]) == 0 or (score ~= false) ~= (ARGV[4] == 'ended') or isInUse(KEYS[1]) then
     return 0
 end
 `;
@@ -105,7 +121,6 @@ export class RedisLink implements Link {
     openWorking() {
         const connection = this.connect({
             maxRetriesPerRequest: null,
-            socketTimeout: TIMING.silenceMs,
             // Connect again, maybe to the server that has taken over, and send the command again.
             reconnectOnError: (error) => {
                 if (!TEMPORARY.test(error.message)) return false;
@@ -175,7 +190,7 @@ export class RedisLink implements Link {
 
     async remove(queue: Queue, id: string, which: 'waiting' | 'ended'): Promise<boolean> {
         const keys = [queue.toKey(id), queue.toKey('repeat')];
-        return (await this.adder.kustoRemove!(...keys, id, 1, queue.toKey(''), which)) === 1; // 0: something of it is running
+        return (await this.adder.kustoRemove!(...keys, id, 1, queue.toKey(''), which)) === 1; // 0: it is not, or something of it is in use
     }
 
     async removeOld(queue: Queue, ended: 'completed' | 'failed', before: number): Promise<void> {
@@ -189,12 +204,13 @@ export class RedisLink implements Link {
         const redis = new Redis(this.broker.url, {
             keepAlive: 10_000,
             connectTimeout: TIMING.callMs,
+            socketTimeout: TIMING.silenceMs, // also for the first answer: a proxy accepts connections while its server is away
             disconnectTimeout: 500, // for a server that does not answer; a process can end only afterwards
             retryStrategy: (times) => this.pauseMs(times),
             ...options,
         });
         endCleanly(redis);
-        redis.setMaxListeners(0); // BullMQ adds some for each of its objects
+        redis.setMaxListeners(Infinity); // BullMQ adds some for each of its objects, and then to this number as well
         redis.on('error', (error) => this.health.bad(error));
         redis.on('ready', () => this.health.connected());
         return redis;

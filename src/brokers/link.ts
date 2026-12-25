@@ -29,7 +29,7 @@ export interface Link {
     exclusively<T>(name: string, work: () => Promise<T>): Promise<T>;
     /**
      * Remove a task and all that has to end before it: as a whole, and only if it still is what it is taken for when
-     * that happens. `false` if not, or if something of it is running.
+     * that happens. `false` if not, if something of it is running, or if it has ended but something before it has not.
      */
     remove(queue: Queue, id: string, which: 'waiting' | 'ended'): Promise<boolean>;
     /**

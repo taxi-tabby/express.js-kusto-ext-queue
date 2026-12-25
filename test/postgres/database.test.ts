@@ -5,14 +5,16 @@ import { Health } from '../../src/brokers/link';
 import { PostgresLink } from '../../src/brokers/postgres';
 import { Log } from '../../src/log';
 import { TIMING } from '../../src/timing';
+import { impatiently, recorder } from '../support/breakable';
 import { on, sleep, until, workbench } from '../support/brokers';
 import { init } from '../support/log';
+import { TcpProxy } from '../support/tcpProxy';
 
 /** What only concerns PostgreSQL. */
 on('postgres', (broker) => {
-    const { open, start } = workbench(broker);
-    const { silenceMs } = TIMING;
-    afterEach(() => void (TIMING.silenceMs = silenceMs));
+    const { open, start, namespace } = workbench(broker);
+    const { silenceMs, idleMs } = TIMING;
+    afterEach(() => void Object.assign(TIMING, { silenceMs, idleMs }));
 
     /** As the owner of the database. */
     async function asOwner<T>(work: (client: Client) => Promise<T>): Promise<T> {
@@ -74,9 +76,49 @@ on('postgres', (broker) => {
         await expect(all.status()).resolves.toMatchObject({ state: 'pending', progress: { done: 0, failed: 0, total: 3 } });
     });
 
+    describe('an id whose old record somebody else is just removing', () => {
+        const { work, ran } = recorder();
+        beforeEach(async () => {
+            ran.length = 0;
+            start([work], { keep: { completed: '1s' } });
+            const first = await work.applyAsync('first', { id: 'x' });
+            await until(async () => ran.length === 1 && !(await first.status()));
+        });
+        const record = () => [`${namespace()}.default`, 'work/x'];
+
+        test('is used again when that is done', async () => {
+            await asOwner(async (client) => {
+                await client.query('BEGIN');
+                await client.query('SELECT FROM bullmq.job WHERE queue = $1 AND id = $2 FOR UPDATE', record());
+                const adding = work.applyAsync('second', { id: 'x' });
+                await sleep(300);
+                await client.query('DELETE FROM bullmq.job WHERE queue = $1 AND id = $2', record());
+                await client.query('COMMIT');
+                await adding;
+            });
+            await until(() => ran.length === 2);
+            expect(ran).toEqual(['first', 'second']);
+        });
+
+        test('is not used again if that takes too long, and whoever asked for it hears of it', async () => {
+            await asOwner(async (client) => {
+                await client.query('BEGIN');
+                await client.query('SELECT FROM bullmq.job WHERE queue = $1 AND id = $2 FOR UPDATE', record());
+                await expect(impatiently(() => work.applyAsync('second', { id: 'x' }))).rejects.toMatchObject({
+                    message: expect.stringMatching(/^\[queue\] work \(x\) was not added: .+ has refused \(its old record cannot be removed\)$/),
+                    maybeAdded: false,
+                });
+                await client.query('ROLLBACK');
+            });
+            await work.applyAsync('third', { id: 'x' });
+            await until(() => ran.length === 2);
+            expect(ran).toEqual(['first', 'third']);
+        });
+    });
+
     /** What the broker opens for itself, and how to break its connections. */
-    function linkOf(name: string) {
-        const url = new URL(broker.url);
+    function linkOf(name: string, address = broker.url) {
+        const url = new URL(address);
         url.searchParams.set('application_name', name);
         const health = new Health('PostgreSQL', new Log());
         const link = new PostgresLink({ kind: 'postgres', url: url.href, label: 'PostgreSQL' }, health);
@@ -95,7 +137,20 @@ on('postgres', (broker) => {
         await expect(link.exclusively('something', async () => 'done')).resolves.toBe('done');
     });
 
+    test('a server that falls silent holds up the ids that are used again only for a while', async () => {
+        TIMING.silenceMs = 500;
+        const { proxy, url } = await TcpProxy.before(broker.url);
+        const { link } = linkOf('silent', url);
+        const stalled = proxy.stall('BEGIN');
+        const first = link.exclusively('something', async () => 'done').catch((error: Error) => error.message);
+        await stalled;
+        await expect(first).resolves.toMatch(/timeout/);
+        await expect(link.exclusively('something', async () => 'done')).resolves.toBe('done');
+        await proxy.down();
+    });
+
     test('a connection that breaks while nobody uses it leaves an error without its password', async () => {
+        TIMING.idleMs = 10_000; // or it may be closed before it can break
         const { link, health, cut } = linkOf('idle');
         await expect(link.usable()).resolves.toBe(true);
         await cut();

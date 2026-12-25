@@ -218,15 +218,17 @@ export class BullWorking implements Working {
         return true;
     }
 
-    /** The time is noted there as well, because BullMQ counts all starts, also those that `stop()` has taken back. */
+    /** The time and the start are noted there as well, because BullMQ counts all starts, also those of the attempts before. */
     private async unknown(job: Job): Promise<{ forMs: number; times: number }> {
-        const [before, after] = ['waits for a process that knows it since ', `, attempt ${job.attemptsMade + 1}`];
-        const note = (await this.notesOn(job)).find((line) => line.startsWith(before) && line.endsWith(after));
-        if (!note) await this.untilAnswered(() => job.log(before + new Date().toISOString() + after));
-        return {
-            forMs: note ? Date.now() - Date.parse(note.slice(before.length, -after.length)) : 0,
-            times: job.attemptsStarted - job.attemptsMade - job.stalledCounter - 1,
-        };
+        const title = `attempt ${job.attemptsMade + 1} waits for a process that knows the task since `;
+        let note = (await this.notesOn(job)).find((line) => line.startsWith(title));
+        if (!note) {
+            const first = `${title}${new Date().toISOString()}, start ${job.attemptsStarted}`;
+            await this.untilAnswered(() => job.log(first));
+            note = first;
+        }
+        const [since, start] = note.slice(title.length).split(', start ');
+        return { forMs: Date.now() - Date.parse(since), times: job.attemptsStarted - Number(start) };
     }
 
     private async notesOn(job: Job): Promise<string[]> {

@@ -95,7 +95,8 @@ export class MemoryBroker implements Broker {
         if (!entry) return false;
         if (entry.parent) throw new Error(`[queue] ${ref.name} (${ref.id}) ${STEP_OF_MORE}`);
         const all = withStepsBefore(entry);
-        if (hasEnded(entry) !== (which === 'ended') || all.some(({ place }) => place === 'active')) return false;
+        const may = which === 'ended' ? all.every(hasEnded) : !hasEnded(entry) && !all.some(({ place }) => place === 'active');
+        if (!may) return false;
         for (const one of all) this.drop(one);
         return true;
     }

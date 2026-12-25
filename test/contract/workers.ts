@@ -248,6 +248,14 @@ export function workers(broker: TestBroker): void {
             const [queue] = await extension.queues();
             await (await queue.getJob(`later/${result.id}`))!.retry();
             await until(async () => (await extension.status()).default.delayed === 1);
+
+            // That nobody was there for a day does not count, just as before.
+            await extension.stop();
+            await sleep(1100);
+            const { log } = start([named('other', () => null)]);
+            await until(() => log.at('Warn').length + log.at('Error').length > 0);
+            expect(log.at('Error')).toEqual([]);
+            await expect(result.get(patience)).rejects.toThrow(/ failed: there is no task "later" in any version that is running$/);
         });
     });
 }

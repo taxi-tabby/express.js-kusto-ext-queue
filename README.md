@@ -323,7 +323,8 @@ await chord(pages.map((page) => render.s({ page })), merge.s({ name })).delay();
 - **A step fails** when its own `retries` are used up. The steps after it do not run and have failed too. Their `error`
   names the task that failed first, and why.
 - **A group** waits until all have ended, and has failed if one of them has. `group.asyncResult(id)` finds it again.
-- **A chord** fails at once, and its last step does not run. The others are still done.
+- **A chord** fails at once, and its last step does not run. The others are still done, and until then `forget()` resolves
+  to `false`.
 - **`chain` and `chord` return their last task.** Its `revoke()` removes all steps, or none if one of them is running. For
   a single step `revoke()` and `forget()` throw an error.
 - **Only the first step of a chain can be a group or a chord.** To split up in the middle, let a task do it:

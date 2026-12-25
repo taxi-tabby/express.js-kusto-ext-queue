@@ -118,6 +118,24 @@ export function crashes(broker: TestBroker): void {
         await proxy.down();
     });
 
+    test('Node.js finds nothing to warn of when the broker goes away and comes back', async () => {
+        const { proxy, url } = await TcpProxy.before(broker.url);
+        const worker = run('run', url);
+        const { task } = recorder('work');
+        open([task]);
+        await task.delay('it');
+        await until(() => /started it/.test(worker.out), 20_000);
+        for (let n = 0; n < 2; n++) {
+            await proxy.down();
+            await sleep(300);
+            await proxy.up();
+            await sleep(1200);
+        }
+        expect(worker.out).toMatch(/trying again/);
+        expect(worker.out).not.toMatch(/Warning/);
+        await proxy.down();
+    });
+
     test('a script that only adds ends by itself', async () => {
         const script = run('add');
         await until(() => script.code !== undefined, 20_000);

@@ -30,7 +30,7 @@ export interface Broker {
     add(job: NewJob): Promise<void>;
     /** `null` also for a record that has expired but has not been removed yet. */
     find(ref: JobRef): Promise<TaskStatus | null>;
-    /** Remove a task, and what has to end before it, unless something of that is running. */
+    /** Remove a task, and what has to end before it, unless something of that is running, or has not ended although the task has. */
     remove(ref: JobRef, which: 'waiting' | 'ended'): Promise<boolean>;
     counts(queue: string): Promise<QueueCounts>;
     /** For a dashboard. */

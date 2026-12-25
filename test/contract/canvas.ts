@@ -1,5 +1,5 @@
 import { chain, chord, defineTask, group } from '../../src';
-import type { TaskOptions } from '../../src';
+import type { Signature, TaskOptions } from '../../src';
 import { TIMING } from '../../src/timing';
 import { gate, sleep, until, workbench } from '../support/brokers';
 import type { TestBroker } from '../support/brokers';
@@ -266,6 +266,52 @@ export function canvas(broker: TestBroker): void {
             await expect(result.revoke()).resolves.toBe(false);
             finish.open();
             await expect(result.get(patience)).resolves.toEqual(['a', 'b']);
+        });
+
+        describe('a chord that has failed', () => {
+            const ran: string[] = [];
+            const [fail, last] = [() => Promise.reject(new Error('no')), () => null].map((run, n) => named(`heavy.${n}`, run, { queue: 'heavy' }));
+            const busy = (queue: string) => {
+                const { open: finish, opened } = gate();
+                return { finish, task: named(`busy.${queue}`, (name) => (ran.push(name), opened), { queue }) };
+            };
+            const options = { queues: { default: { concurrency: 1 }, other: { concurrency: 1 }, heavy: {} } };
+            beforeEach(() => void (ran.length = 0));
+
+            test.each([
+                ['wait', 'itself', (one: Signature<any>) => one],
+                ['run', 'itself', (one: Signature<any>) => one],
+                ['wait', 'in a group', (one: Signature<any>) => group([one])],
+                ['run', 'in a group', (one: Signature<any>) => group([one])],
+            ] as const)('keeps its record as long as others in it still %s (%s)', async (others, _where, wrap) => {
+                const { task, finish } = busy('default');
+                start([task, fail, last], options);
+                const before = others === 'wait' ? ['stranger'] : [];
+                for (const name of before) await task.delay(name); // it takes the only place
+                const result = await wrap(chord([task.s('a'), task.s('b'), fail.s()], last.s())).delay();
+                await until(() => ran.length === 1);
+                await expect(result.get(patience)).rejects.toThrow(/no$/);
+                await expect(result.forget()).resolves.toBe(false);
+                finish();
+                await until(() => result.forget());
+                await expect(result.status()).resolves.toBeNull();
+                expect(ran.sort()).toEqual(['a', 'b', ...before]);
+            });
+
+            test('cannot be revoked with the group it is in while others in it still run', async () => {
+                const [first, other] = [busy('default'), busy('other')];
+                start([first.task, other.task, fail, last], options);
+                await other.task.delay('stranger'); // it takes the only place
+                const result = await group([chord([first.task.s('a'), fail.s()], last.s()), other.task.s('b')]).delay();
+                await until(async () => (await last.asyncResult(`${result.id}.0`).status())?.state === 'failure');
+                await until(() => ran.length === 2);
+                await expect(result.revoke()).resolves.toBe(false);
+                first.finish();
+                await until(() => result.revoke());
+                other.finish();
+                await (await other.task.delay('c')).get(patience);
+                expect(ran.sort()).toEqual(['a', 'c', 'stranger']);
+            });
         });
 
         test('after the end, with all records', async () => {

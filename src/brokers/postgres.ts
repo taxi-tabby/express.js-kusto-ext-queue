@@ -25,8 +25,10 @@ const REMOVE_OLD = `
     DELETE FROM job USING old WHERE job.queue = $1 AND job.id = old.id`;
 
 /**
- * With all that has to end before it, and only if it is in one of the states when that happens. A row that somebody
- * else holds belongs to a task that is just being started or recorded. So this never waits while it holds others.
+ * With all that has to end before it, and only if it is in one of the states when that happens. BullMQ looks for locks
+ * too, but not behind a step that has ended: a chord fails while others in it are still running, or have not even begun.
+ * A row that somebody else holds belongs to a task that is just being started, recorded or removed. So this never waits
+ * while it holds others.
  */
 const REMOVE = `
     WITH RECURSIVE wanted AS (
@@ -34,11 +36,14 @@ const REMOVE = `
         UNION ALL
         SELECT job.queue, job.id FROM wanted JOIN job ON job.parent_queue = wanted.queue AND job.parent_id = wanted.id
     ), held AS MATERIALIZED (
-        SELECT job.queue, job.id, job.state FROM job JOIN wanted USING (queue, id) FOR UPDATE OF job SKIP LOCKED
+        SELECT job.queue, job.id, job.state IN ('completed', 'failed') AS ended,
+            job.locked_until_ms > extract(epoch FROM clock_timestamp()) * 1000 AS running
+        FROM job JOIN wanted USING (queue, id) FOR UPDATE OF job SKIP LOCKED
     )
     SELECT remove($1, $2, true) AS removed
     WHERE (SELECT count(*) FROM held) = (SELECT count(*) FROM wanted)
-    AND (SELECT state IN ('completed', 'failed') FROM held WHERE queue = $1 AND id = $2) = $3`;
+    AND (SELECT ended FROM held WHERE queue = $1 AND id = $2) = $3
+    AND NOT EXISTS (SELECT FROM held WHERE running OR ($3 AND NOT ended))`;
 
 /** One pool for everything, because connections to PostgreSQL are expensive. */
 export class PostgresLink implements Link {
@@ -119,13 +124,12 @@ export class PostgresLink implements Link {
     }
 
     async remove(queue: Queue, id: string, which: 'waiting' | 'ended'): Promise<boolean> {
-        const query = { text: REMOVE, values: [queue.name, id, which === 'ended'], query_timeout: TIMING.silenceMs } as QueryConfig;
-        const { rows } = await this.pool.query<{ removed: number }>(query);
+        const { rows } = await this.pool.query<{ removed: number }>(limited(REMOVE, [queue.name, id, which === 'ended']));
         return rows.length > 0 && rows[0].removed > 0; // it removes nothing of which a part is running
     }
 
     async removeOld(queue: Queue, ended: 'completed' | 'failed', before: number): Promise<void> {
-        const query = { text: REMOVE_OLD, values: [queue.name, ended, before], query_timeout: TIMING.silenceMs } as QueryConfig;
+        const query = limited(REMOVE_OLD, [queue.name, ended, before]);
         while ((await this.pool.query(query)).rowCount === REMOVED_AT_ONCE);
     }
 
@@ -133,10 +137,10 @@ export class PostgresLink implements Link {
         let client: PoolClient | undefined;
         try {
             client = await this.pool.connect();
-            await client.query('BEGIN');
-            await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [name]);
+            await client.query(limited('BEGIN'));
+            await client.query(limited('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [name]));
             const result = await work();
-            await client.query('COMMIT');
+            await client.query(limited('COMMIT'));
             client.release();
             return result;
         } catch (error) {
@@ -168,7 +172,7 @@ function forBullMQ(pool: Pool, health: Health): Pool {
      */
     const query = async (text: string, values: unknown[] = []) => {
         try {
-            return await pool.query({ text, values, query_timeout: patienceFor(values) } as QueryConfig);
+            return await pool.query(limited(text, values, patienceFor(values)));
         } catch (thrown) {
             const error = thrown as Error;
             if (isAnswer(error) && classify(error) === 'refused') throw error;
@@ -189,6 +193,9 @@ function forBullMQ(pool: Pool, health: Health): Pool {
         },
     });
 }
+
+/** A statement whose answer is not waited for without end. The types of `pg` do not know that. */
+const limited = (text: string, values: unknown[] = [], query_timeout = TIMING.silenceMs) => ({ text, values, query_timeout }) as QueryConfig;
 
 /** The longer the values, the longer an answer may take: a single statement adds a whole group. 10,000 steps are about 4 MB. */
 function patienceFor(values: unknown[]): number {

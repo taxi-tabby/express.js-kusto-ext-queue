@@ -11,6 +11,7 @@ export class TcpProxy {
     private readonly pairs = new Set<Socket[]>();
     private holding = false;
     private refusing = false;
+    private ignoring = false;
     /** How many there have been in all. */
     attempts = 0;
     private trap: { text: string; moment: Moment; sprung: () => void } | undefined;
@@ -59,6 +60,12 @@ export class TcpProxy {
     refuse(refusing: boolean): void {
         this.refusing = refusing;
         if (refusing) for (const pair of this.pairs) for (const socket of pair) socket.destroy();
+    }
+
+    /** Cuts all connections, and accepts new ones on which nothing ever comes back, like another proxy whose server is away. */
+    ignore(ignoring: boolean): void {
+        this.ignoring = ignoring;
+        if (ignoring) for (const pair of this.pairs) for (const socket of pair) socket.destroy();
     }
 
     /** Keeps connections open but passes nothing on, like a server that has stopped answering. */
@@ -113,6 +120,6 @@ export class TcpProxy {
             target.once('data', () => setTimeout(spring, 50)); // the answer may come in several parts
             target.write(data);
         });
-        if (this.holding) for (const socket of pair) socket.pause();
+        if (this.holding || this.ignoring) for (const socket of pair) socket.pause();
     }
 }
