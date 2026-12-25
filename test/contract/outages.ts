@@ -66,6 +66,7 @@ export function outages(broker: TestBroker): void {
         const { work, ran } = recorder();
         const { extension, log } = start([work], { broker: line.url });
         await (await work.delay('first')).get(patience);
+        await sleep(300); // until the worker knows as well that this has been recorded, or stop() waits for it
         await line.proxy.down();
         await expect(extension.stop()).resolves.toBe(true);
         extension.start();
