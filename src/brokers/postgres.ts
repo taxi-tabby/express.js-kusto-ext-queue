@@ -1,4 +1,4 @@
-import type { Client, ClientConfig, Pool, PoolClient, PoolConfig, QueryConfig } from 'pg';
+import type { Client, ClientConfig, Pool, PoolClient, QueryConfig } from 'pg';
 import type { BrokerSettings } from '../definition';
 import { TIMING } from '../timing';
 import { loadBullMQ, loadPg } from './drivers';
@@ -33,11 +33,11 @@ export class PostgresLink implements Link {
             keepAlive: true,
             keepAliveInitialDelayMillis: 10_000,
         };
-        this.pool = createPool(health, { ...this.connection, max: SHARED, idleTimeoutMillis: TIMING.idleMs, allowExitOnIdle: true });
-        this.pool.setMaxListeners(0); // BullMQ adds one for each of its objects
+        const { Pool } = loadPg();
+        this.pool = new Pool({ ...this.connection, max: SHARED, idleTimeoutMillis: TIMING.idleMs, allowExitOnIdle: true });
         this.pool.on('error', (error) => health.bad(error)); // of a connection that was idle
         this.pool.on('connect', () => health.connected());
-        this.adding = { connection: this.pool };
+        this.adding = { connection: forBullMQ(this.pool, health) };
     }
 
     /** Each worker keeps one connection to be notified, and gives it back when it is closed. */
@@ -114,28 +114,33 @@ async function createTables(client: Client): Promise<void> {
     }
 }
 
-/**
- * BullMQ repeats what it could not record only for its own kind of error. Any other, such as those of
- * `pg` for a lost connection, it takes for a failure of the task: one that has ended would be marked as
- * failed, or run again.
- */
-function createPool(health: Health, config: PoolConfig): Pool {
-    const { Pool } = loadPg();
+/** The pool as BullMQ sees it. */
+function forBullMQ(pool: Pool, health: Health): Pool {
     const { ConnectionClosedError } = loadBullMQ();
-    class RepeatingPool extends Pool {
-        // Of its overloads BullMQ only uses this one.
-        override async query(...[text, values = []]: any[]): Promise<any> {
-            try {
-                return await super.query({ text, values, query_timeout: patienceFor(values) } as QueryConfig);
-            } catch (thrown) {
-                const error = thrown as Error;
-                if (isAnswer(error) && classify(error) === 'refused') throw error;
-                health.bad(error);
-                throw new ConnectionClosedError(error.message, error);
-            }
+    /*
+     * BullMQ repeats what it could not record only for its own kind of error. Any other, such as those of
+     * `pg` for a lost connection, it takes for a failure of the task: one that has ended would be marked as
+     * failed, or run again.
+     */
+    const query = async (text: string, values: unknown[] = []) => {
+        try {
+            return await pool.query({ text, values, query_timeout: patienceFor(values) } as QueryConfig);
+        } catch (thrown) {
+            const error = thrown as Error;
+            if (isAnswer(error) && classify(error) === 'refused') throw error;
+            health.bad(error);
+            throw new ConnectionClosedError(error.message, error);
         }
-    }
-    return new RepeatingPool(config);
+    };
+    // Each of its objects would listen for errors, and go on after it was closed. The link does that for all of them.
+    const on = () => undefined;
+    const own: Record<string | symbol, unknown> = { query, on };
+    return new Proxy(pool, {
+        get(target, key) {
+            const value = own[key] ?? Reflect.get(target, key);
+            return typeof value === 'function' ? value.bind(target) : value;
+        },
+    });
 }
 
 /** The longer the values, the longer an answer may take: a single statement adds a whole group. 10,000 steps are about 4 MB. */

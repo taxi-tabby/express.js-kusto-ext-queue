@@ -36,8 +36,8 @@ export interface Opened {
 export interface Marks {
     /** It was added without data. PostgreSQL would return an empty object. */
     readonly noData?: true;
-    /** Nothing comes before it, so nobody has to ask for results. That makes a small task a fifth faster. */
-    readonly first?: true;
+    /** How many steps come directly before it. Without any, nobody has to ask for results, which makes a small task a fifth faster. */
+    readonly steps: number;
 }
 
 /** What the error of a call says, and what it may take. */
@@ -237,7 +237,7 @@ export class BullBroker implements Broker {
     }
 
     private toFlow(job: NewJob, next?: NewJob): FlowJob {
-        const marks: Marks = { ...(job.data === null && { noData: true }), ...(job.before.length === 0 && { first: true }) };
+        const marks: Marks = { ...(job.data === null && { noData: true }), steps: job.before.length };
         return {
             name: job.name,
             queueName: this.fullName(job.queue),

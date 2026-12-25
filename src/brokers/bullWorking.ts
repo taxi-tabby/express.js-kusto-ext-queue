@@ -1,5 +1,7 @@
 import type { Job, Worker, WorkerOptions } from 'bullmq';
 import type { Settings } from '../definition';
+import { HOUR } from '../duration';
+import { NoRetry } from '../errors';
 import type { Log } from '../log';
 import { GROUP } from '../runner';
 import type { ActiveJob, StepResults, Verdict } from '../runner';
@@ -43,6 +45,8 @@ export class BullWorking implements Working {
     private readonly halting: Promise<void>;
     private sayHalt!: () => void;
     private closed = false;
+    /** While there is no connection, nothing else would keep a process running that has no server. */
+    private readonly alive = setInterval(() => undefined, HOUR);
 
     constructor(private readonly parts: Parts) {
         this.halting = new Promise((resolve) => (this.sayHalt = resolve));
@@ -67,15 +71,16 @@ export class BullWorking implements Working {
     async close(): Promise<void> {
         await within(TIMING.closeMs, Promise.all(this.loops)); // a task can still be on its way, and is handed back
         this.closed = true;
+        clearInterval(this.alive);
         for (const worker of this.workers) worker.close(true).catch(() => undefined);
         this.connection?.close();
     }
 
     /** A worker that has no connection when it is made never recovers, so another one is made. */
     private async keepWorking(queue: string): Promise<void> {
-        const { health, open } = this.parts;
+        const { health } = this.parts;
         while (!this.halted) {
-            await Promise.race([open(), this.halting]);
+            await Promise.race([this.connected(), this.halting]);
             if (this.halted) return;
             const worker = this.createWorker(queue);
             this.workers.add(worker);
@@ -91,6 +96,12 @@ export class BullWorking implements Working {
             worker.close(true).catch(() => undefined);
             await pause(TIMING.recordAgainMs);
         }
+    }
+
+    private async connected(): Promise<void> {
+        const { open, link } = this.parts;
+        await open();
+        while (!this.halted && !(await link.usable())) await pause(TIMING.recordAgainMs);
     }
 
     private createWorker(queue: string): Worker {
@@ -160,7 +171,7 @@ export class BullWorking implements Working {
     }
 
     private toActive(job: Job): ActiveJob {
-        const { noData, first } = (job.opts as { kusto?: Marks }).kusto ?? {};
+        const { noData, steps }: Partial<Marks> = (job.opts as { kusto?: Marks }).kusto ?? {};
         return {
             id: userId(job.name, job.id!),
             name: job.name,
@@ -168,7 +179,14 @@ export class BullWorking implements Working {
             attempt: job.attemptsMade + 1,
             putOff: Math.max(0, job.attemptsStarted - job.attemptsMade - job.stalledCounter - 1),
             interrupted: job.stalledCounter > 0,
-            results: async () => (first ? { values: {}, failures: {} } : this.untilAnswered(() => resultsBefore(job))),
+            results: async () => {
+                if (steps === 0) return { values: {}, failures: {} };
+                const results = await this.untilAnswered(() => resultsBefore(job));
+                const missing = (steps ?? 0) - Object.keys(results.values).length - Object.keys(results.failures).length;
+                if (missing <= 0) return results;
+                // Somebody has removed a step, for example in a dashboard. BullMQ then no longer waits for it.
+                throw new NoRetry(`${missing} of ${steps} results of the steps before it are missing`);
+            },
             saveProgress: (value) => job.updateProgress(value as object),
         };
     }
