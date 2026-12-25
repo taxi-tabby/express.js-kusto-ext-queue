@@ -1,6 +1,5 @@
 import type { Job, Queue, Worker, WorkerOptions } from 'bullmq';
 import type { Settings } from '../definition';
-import { HOUR } from '../duration';
 import { NoRetry } from '../errors';
 import type { Log } from '../log';
 import { GROUP } from '../runner';
@@ -31,6 +30,7 @@ interface Parts {
     readonly health: Health;
     readonly log: Log;
     readonly run: (job: ActiveJob) => Promise<Verdict>;
+    readonly removeExpired: (queue: string) => Promise<void>;
 }
 
 /** One BullMQ worker for each queue. Translates between them and the runner. */
@@ -46,7 +46,8 @@ export class BullWorking implements Working {
     private sayHalt!: () => void;
     private closed = false;
     /** While there is no connection, nothing else would keep a process running that has no server. */
-    private readonly alive = setInterval(() => undefined, HOUR);
+    private readonly sweeper = setInterval(() => void this.sweep(), TIMING.sweepMs);
+    private sweeping = false;
 
     constructor(private readonly parts: Parts) {
         this.halting = new Promise((resolve) => (this.sayHalt = resolve));
@@ -71,9 +72,17 @@ export class BullWorking implements Working {
     async close(): Promise<void> {
         await within(TIMING.closeMs, Promise.all(this.loops)); // a task can still be on its way, and is handed back
         this.closed = true;
-        clearInterval(this.alive);
+        clearInterval(this.sweeper);
         for (const worker of this.workers) worker.close(true).catch(() => undefined);
         this.connection?.close();
+    }
+
+    /** BullMQ removes old records only when another task of the same queue ends in the same way. */
+    private async sweep(): Promise<void> {
+        if (this.halted || this.sweeping) return;
+        this.sweeping = true;
+        for (const queue of this.parts.names.keys()) await this.parts.removeExpired(queue);
+        this.sweeping = false;
     }
 
     /** A worker that has no connection when it is made never recovers, so another one is made. */
@@ -204,10 +213,14 @@ export class BullWorking implements Working {
         return true;
     }
 
-    /** With a text that every broker can store, and without a name that means something to BullMQ. */
+    /**
+     * With a text that every broker can store, and with neither a name nor a message that means something to
+     * BullMQ: it records nothing for one of them, and starts the task again at once, without end.
+     */
     private asStored(error: Error, job: Job, reason: Error): Error {
+        const message = storableText(messageOf(reason));
         job.opts.stackTraceLimit = KEPT_STACKS;
-        error.message = storableText(messageOf(reason));
+        error.message = message === loadBullMQ().RATE_LIMIT_ERROR ? `Error: ${message}` : message;
         error.stack = storableText(reason.stack ?? '', MAX_STACK);
         return error;
     }
@@ -241,7 +254,8 @@ export class BullWorking implements Working {
             return log.write('Error', `${titleOf(job.id!)}: ${DIED}`);
         }
         const step = await this.untilAnswered(async () => (await this.queueNamed(name))?.getJob(id)).catch(() => undefined);
-        job.deferredFailure = NOT_RUN + (step ? firstReason(step.name, step.failedReason) : nameOf(id));
+        // Without a reason if its record is gone, or if somebody has started it again since.
+        job.deferredFailure = NOT_RUN + (step?.failedReason ? firstReason(step.name, step.failedReason) : nameOf(id));
         log.write('Warn', `${titleOf(job.id!)}: ${job.deferredFailure}`);
     }
 

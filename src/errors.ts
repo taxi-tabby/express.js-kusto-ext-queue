@@ -1,4 +1,4 @@
-import { readDuration } from './duration';
+import { checkDelay, readDuration } from './duration';
 import { messageOf, toError } from './thrown';
 import type { Duration } from './types';
 
@@ -13,7 +13,8 @@ export class Retry extends Error {
     constructor({ countdown, message, cause }: { countdown?: Duration; message?: string; cause?: unknown } = {}) {
         const reason = cause === undefined ? 'the task asked to be run again' : messageOf(toError(cause));
         super(message ?? reason, cause === undefined ? undefined : { cause });
-        this.countdownMs = countdown === undefined ? undefined : readDuration('Retry: countdown', countdown, '10m', 0);
+        const key = 'Retry: countdown';
+        this.countdownMs = countdown === undefined ? undefined : checkDelay(key, readDuration(key, countdown, '10m', 0));
     }
 }
 

@@ -4,6 +4,7 @@ import { resolveOptions } from '../src/definition';
 import { Log } from '../src/log';
 import { Runner } from '../src/runner';
 import type { ActiveJob, StepResults } from '../src/runner';
+import { TIMING } from '../src/timing';
 import { printed, recordingLog } from './support/log';
 
 beforeEach(() => void jest.useFakeTimers());
@@ -139,9 +140,14 @@ describe('retries', () => {
         await expect(failing({ run: () => Promise.reject(new Retry({ cause })) }).run()).resolves.toEqual(retry(2500, cause.message));
     });
 
-    test('a Retry with a countdown that makes no sense is an ordinary failure', async () => {
-        const run = () => { throw new Retry({ countdown: NaN }); }; // prettier-ignore
-        await expect(failing({ run }).run()).resolves.toEqual(retry(expect.any(Number), expect.stringMatching(/countdown must be/)));
+    test.each([
+        [NaN, /countdown must be/],
+        [Date.UTC(2026, 0), /countdown can be at most 10 years/], // when to try again, instead of how long to wait
+    ])('a Retry with a countdown that makes no sense is an ordinary failure: %p', async (countdown, message) => {
+        const run = () => { throw new Retry({ countdown }); }; // prettier-ignore
+        const verdict: any = await failing({ run }).run();
+        expect(verdict).toEqual(retry(expect.any(Number), expect.stringMatching(message)));
+        expect(verdict.delayMs).toBeLessThanOrEqual(5000);
     });
 
     test('Retry cannot do more than `retries`, and the error says so', async () => {
@@ -404,6 +410,37 @@ describe('progress', () => {
             expect.stringMatching(/mail\.send \(id-1\): progress\.at is a Date/),
             expect.stringMatching(/mail\.send \(id-1\): its progress could not be saved/),
         ]);
+    });
+
+    test('holds up the task for 5 seconds at most, and not again, while the broker is away', async () => {
+        const passed: number[] = [];
+        const { saves, settled } = slowly(async (progress) => {
+            for (let percent = 1; percent <= 3; percent++) {
+                await progress(percent);
+                passed.push(percent);
+            }
+        });
+        await jest.advanceTimersByTimeAsync(TIMING.callMs - 1);
+        expect(passed).toEqual([]);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(passed).toEqual([1, 2, 3]);
+        expect(settled).not.toHaveBeenCalled(); // its end could not be recorded either
+        saves[0].done();
+        await jest.advanceTimersByTimeAsync(0);
+        saves[1].done();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(saves.map(({ value }) => value)).toEqual([1, 3]);
+        expect(settled).toHaveBeenCalledWith({ kind: 'success', result: null });
+    });
+
+    test('says once that it cannot be saved, however often that happens', async () => {
+        const { lines, run } = setup({
+            run: async (_data, { progress }) => {
+                for (let percent = 1; percent <= 100; percent++) await progress(percent);
+            },
+        });
+        await run({ saveProgress: () => Promise.reject(new Error('connection lost')) });
+        expect(lines.at('Warn')).toEqual([expect.stringMatching(/its progress could not be saved/)]);
     });
 
     test('is ignored after the end', async () => {

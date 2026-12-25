@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'crypto';
+import type { Queue } from 'bullmq';
 import type { Redis, RedisOptions } from 'ioredis';
 import type { BrokerSettings } from '../definition';
 import type { Log } from '../log';
 import { TIMING } from '../timing';
 import { pause } from '../wait';
 import { loadBullMQ, loadRedis } from './drivers';
+import { REMOVED_AT_ONCE } from './link';
 import type { Failure, Health, Link } from './link';
 
 /** What `ioredis` says, and BullMQ understands. */
@@ -142,6 +144,12 @@ export class RedisLink implements Link {
             const release = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end";
             await this.adder.eval(release, 1, key, token).catch(() => undefined); // it expires
         }
+    }
+
+    async removeOld(queue: Queue, ended: 'completed' | 'failed', before: number): Promise<void> {
+        // Asked first, because `clean()` adds an event each time, and nothing removes those of a queue without tasks.
+        const old = await this.adder.zcount(queue.toKey(ended), 0, before);
+        for (let left = old; left > 0; left -= REMOVED_AT_ONCE) await queue.clean(Date.now() - before, REMOVED_AT_ONCE, ended);
     }
 
     private connect(options: RedisOptions): Redis {

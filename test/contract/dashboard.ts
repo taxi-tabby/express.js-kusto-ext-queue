@@ -1,4 +1,4 @@
-import { chain, group } from '../../src';
+import { chain, defineTask, group } from '../../src';
 import { recorder } from '../support/breakable';
 import { sleep, until, workbench } from '../support/brokers';
 import type { TestBroker } from '../support/brokers';
@@ -35,6 +35,26 @@ export function dashboard(broker: TestBroker): void {
         await expect(result.get(patience)).resolves.toBe('did it');
         await expect(result.status()).resolves.toMatchObject({ state: 'success', error: null });
         expect(ran).toEqual(['it', 'it']);
+    });
+
+    test('a step that somebody tries again comes too late for the next one, which fails and says why', async () => {
+        let works = false;
+        const create = () => [
+            defineTask({ name: 'first', run: () => { if (!works) throw new Error('not yet'); } }), // prettier-ignore
+            defineTask({ name: 'last', queue: 'heavy', run: () => 'ran' }),
+        ];
+        const [first, last] = create();
+        const { extension } = start([first, last], { queues: { heavy: {} }, worker: 'default' });
+        const result = await chain(first.s(), last.s()).delay();
+        const [queue] = await extension.queues();
+        const id = `first/${result.id}.p1`;
+        await until(async () => (await queue.getJobState(id)) === 'failed');
+        works = true;
+        await (await queue.getJob(id))!.retry();
+        await until(async () => (await queue.getJobState(id)) === 'completed');
+        const { log } = start(create(), { queues: { heavy: {} }, worker: 'heavy' });
+        await expect(result.get(patience)).rejects.toThrow(/ failed: first$/);
+        expect(log.at('Warn')).toEqual([expect.stringMatching(/^\[queue\] last \(.+\): not run, because a step before it failed: first$/)]);
     });
 
     test('a task that waits for its time can be started at once', async () => {

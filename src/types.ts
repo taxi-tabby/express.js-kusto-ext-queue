@@ -92,7 +92,10 @@ export interface TaskContext {
     readonly previous: unknown;
     /** Aborted at the end of `timeout`, and when the server stops and the task has not ended in time. */
     readonly signal: AbortSignal;
-    /** Shown by `status()` until the task ends. Never throws: if it cannot be saved, that is only logged. */
+    /**
+     * Shown by `status()`. Never throws: if it cannot be saved, that is only logged. Waits at most 5 seconds if the
+     * broker is away.
+     */
     progress(value: unknown): Promise<void>;
     readonly log: TaskLog;
 }
@@ -104,7 +107,7 @@ export interface TaskOptions<D, R> {
     queue?: string;
     /** How often to try again after a failure. Default: 0. */
     retries?: number;
-    /** The wait before the first retry. It doubles each time, up to an hour, and is shortened by up to half at random. Default: `'5s'`. */
+    /** The wait before the first retry. It doubles each time, up to an hour, and is shortened by up to half at random. Only with `retries`. Default: `'5s'`. */
     retryDelay?: Duration;
     /** For one attempt. Then its `signal` is aborted and the attempt has failed. Default: none. */
     timeout?: Duration;
@@ -125,13 +128,13 @@ export interface ApplyOptions {
     countdown?: Duration;
     /** Wait until this time. One in the past means now. */
     eta?: Date;
-    /** With an id a task is added only once, for as long as its record is kept. */
+    /** With an id a task is added only once, for as long as its record is kept. Up to 200 characters, without line breaks. */
     id?: string;
 }
 
 /** A task with its data, or what `chain`, `group` and `chord` have made of several. It can be a step of another one. */
 export interface Signature<R = unknown> {
-    /** Add all of it or nothing. Rejects within 5 seconds if the broker cannot be reached. */
+    /** Add all of it or nothing. Rejects within 5 seconds if the broker cannot be reached. Many steps may take longer. */
     delay(): Promise<TaskResult<R>>;
     /** Never set. It keeps a task itself from being taken for a step: that is `task.s(data)`. */
     readonly name?: undefined;
@@ -169,13 +172,13 @@ export interface TaskStatus<R = unknown> {
 
 export interface TaskResult<R = unknown> {
     readonly id: string;
-    /** `null` if there is no such task, or no longer: see `keep`. */
+    /** `null` if there is no such task, or no longer: see `keep`. Rejects with a `BrokerError` if the broker is away, like the others. */
     status(): Promise<TaskStatus<R> | null>;
-    /** Wait for the result. Rejects if the task failed, does not exist, or has not ended in time. */
+    /** Wait for the result. Rejects with a `ResultError` if the task failed, does not exist, or has not ended in time. */
     get(options: { timeout: Duration }): Promise<R>;
-    /** Remove it before it starts. `false` if it is running, has ended or does not exist. */
+    /** Remove it before it starts. `false` if it is running, has ended or does not exist. Throws for a single step of a chain or a group. */
     revoke(): Promise<boolean>;
-    /** Remove the record of a task that has ended, so that its id can be used again. */
+    /** Remove the record of a task that has ended, so that its id can be used again. Throws for a single step of a chain or a group. */
     forget(): Promise<boolean>;
 }
 
@@ -191,7 +194,7 @@ export interface QueueOptions {
     tasks: Task<any, any>[];
     /** `redis://…`, `postgres://…` or `'memory'`. If it is not set: memory in development, no start in production. */
     broker?: string | undefined;
-    /** Which queues this process works on: `'heavy'`, `'default,heavy'`, `'off'` for none. If it is not set: all of them. */
+    /** Which queues this process works on: `'heavy'`, `'default,heavy'`, `'off'` for none. If it is not set: all of them. Not with a memory broker. */
     worker?: string | undefined;
     queues?: Record<string, QueueSettings>;
     /** How long the record of a task is kept after it has ended. Default: an hour, and 7 days for a failure. */

@@ -166,6 +166,9 @@ describe('applyAsync', () => {
         ['an empty id', { id: '' }, /id must be text of 1 to 200 characters, got ''/],
         ['a number as the id', { id: 42 }, /id must be text of 1 to 200 characters, got 42/],
         ['an endless id', { id: 'x'.repeat(201) }, /id must be text of 1 to 200 characters/],
+        ['an id that would write a line of its own in the log', { id: 'a\nb' }, /id contains a line break or another control character$/],
+        ['an id that would colour the log', { id: 'a\u001b[31mb' }, /id contains a line break or another control character$/],
+        ['an id with a rare line break', { id: 'a\u2028b' }, /id contains a line break or another control character$/],
         ['half an emoji as the id', { id: '👍'.slice(0, 1) }, /id contains half of a character/],
     ])('refuses %s', async (_what, options, message) => {
         const note = task();

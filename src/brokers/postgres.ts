@@ -1,8 +1,9 @@
+import type { Queue } from 'bullmq';
 import type { Client, ClientConfig, Pool, PoolClient, QueryConfig } from 'pg';
 import type { BrokerSettings } from '../definition';
 import { TIMING } from '../timing';
 import { loadBullMQ, loadPg } from './drivers';
-import { isAnswer } from './link';
+import { isAnswer, REMOVED_AT_ONCE } from './link';
 import type { Failure, Health, Link } from './link';
 
 /** BullMQ always uses this one if it is given a pool. */
@@ -14,6 +15,14 @@ const NO_PERMISSION = '42501';
 
 /** Connections for adding and asking, and for what the workers record. */
 const SHARED = 4;
+
+/** Like BullMQ itself when a task ends. Its `clean()` would also remove the results that a step still waits for. */
+const REMOVE_OLD = `
+    WITH old AS (
+        SELECT id FROM job WHERE queue = $1 AND state = $2 AND finished_at_ms <= $3
+        ORDER BY finished_at_ms LIMIT ${REMOVED_AT_ONCE} FOR UPDATE SKIP LOCKED
+    )
+    DELETE FROM job USING old WHERE job.queue = $1 AND job.id = old.id`;
 
 /** One pool for everything, because connections to PostgreSQL are expensive. */
 export class PostgresLink implements Link {
@@ -36,7 +45,11 @@ export class PostgresLink implements Link {
         const { Pool } = loadPg();
         this.pool = new Pool({ ...this.connection, max: SHARED, idleTimeoutMillis: TIMING.idleMs, allowExitOnIdle: true });
         this.pool.on('error', (error) => health.bad(error)); // of a connection that was idle
-        this.pool.on('connect', () => health.connected());
+        this.pool.on('connect', (client) => {
+            // While somebody holds it, the pool does not listen, and an error that nobody listens for ends the process.
+            client.on('error', () => undefined);
+            health.connected();
+        });
         this.adding = { connection: forBullMQ(this.pool, health) };
     }
 
@@ -83,6 +96,11 @@ export class PostgresLink implements Link {
         const turn = this.replacing.then(() => this.locked(name, work));
         this.replacing = turn.catch(() => undefined);
         return turn;
+    }
+
+    async removeOld(queue: Queue, ended: 'completed' | 'failed', before: number): Promise<void> {
+        const query = { text: REMOVE_OLD, values: [queue.name, ended, before], query_timeout: TIMING.silenceMs } as QueryConfig;
+        while ((await this.pool.query(query)).rowCount === REMOVED_AT_ONCE);
     }
 
     private async locked<T>(name: string, work: () => Promise<T>): Promise<T> {

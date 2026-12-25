@@ -184,8 +184,8 @@ describe('the grace of stop()', () => {
         else process.env.SHUTDOWN_DRAIN_MS = SHUTDOWN_DRAIN_MS;
     });
 
-    /** How long it takes until the signal of a running task is aborted, or `undefined` if that does not happen within half a second. */
-    async function graceOf(argument?: number): Promise<number | undefined> {
+    /** How long it takes until the signal of a running task is aborted, or `undefined` if that does not happen in this time. */
+    async function graceOf(argument?: number, waitMs = 500): Promise<number | undefined> {
         let abortedAt: number | undefined;
         const { extension, task } = await boot('express', (_data, { signal }) =>
             new Promise((resolve) => signal.addEventListener('abort', () => resolve((abortedAt = Date.now())))),
@@ -195,15 +195,15 @@ describe('the grace of stop()', () => {
         await until(async () => (await result.status())?.state === 'started');
         const asked = Date.now();
         void extension.stop(argument);
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
         return abortedAt && abortedAt - asked;
     }
 
     test('is that of Core.drain(), unless it is given', async () => {
-        process.env.SHUTDOWN_DRAIN_MS = '200';
-        const [fromEnvironment, given] = await Promise.all([graceOf(), graceOf(0)]);
-        expect(fromEnvironment).toBeGreaterThanOrEqual(190);
-        expect(given).toBeLessThan(150);
+        process.env.SHUTDOWN_DRAIN_MS = '500';
+        const [fromEnvironment, given] = await Promise.all([graceOf(undefined, 1500), graceOf(0, 1500)]);
+        expect(fromEnvironment).toBeGreaterThanOrEqual(490);
+        expect(given).toBeLessThan(400);
     });
 
     test.each(['', 'abc', '-1', '1.5', '99999999999'])('SHUTDOWN_DRAIN_MS=%j does not mean "none at all"', async (value) => {

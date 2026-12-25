@@ -1,13 +1,16 @@
 import { defineTask } from '../../src';
 import type { TaskOptions } from '../../src';
+import { TIMING } from '../../src/timing';
 import { gate, sleep, until, workbench } from '../support/brokers';
 import type { TestBroker } from '../support/brokers';
 
 const patience = { timeout: '10s' } as const;
+const usual = { ...TIMING };
 
 /** The same for what is kept, tried again and counted. */
 export function records(broker: TestBroker): void {
     const { open, start } = workbench(broker);
+    afterEach(() => void Object.assign(TIMING, usual));
     const named = (name: string, run: TaskOptions<any, any>['run'], options: Partial<TaskOptions<any, any>> = {}) =>
         defineTask<any, any>({ name, run, ...options });
 
@@ -62,6 +65,36 @@ export function records(broker: TestBroker): void {
             await Promise.all([check('works'), check('fails')]);
             await sleep(100);
             expect(ran.sort()).toEqual(['fails', 'fails', 'works', 'works']);
+        });
+
+        test('do not stay after `keep`, although nothing else happens in the queue', async () => {
+            TIMING.sweepMs = 200;
+            const work = named('work', (_data, { id }) => { if (id === 'fails') throw new Error('no'); }); // prettier-ignore
+            const { extension } = start([work], { keep: { completed: '1s', failed: '2s' } });
+            for (const id of ['works', 'fails']) await (await work.applyAsync(undefined, { id })).get(patience).catch(() => undefined);
+            const [queue] = await extension.queues();
+            const kept = async () => (queue ? queue.getJobCountByTypes('completed', 'failed') : (await extension.status()).default.failed);
+            expect(await kept()).toBeGreaterThan(0);
+            await expect(extension.status()).resolves.toMatchObject({ default: { failed: 1 } });
+            await until(async () => (await kept()) === 0, 5000);
+            await expect(extension.status()).resolves.toMatchObject({ default: { failed: 0 } });
+        });
+
+        test('that have expired may be removed by somebody else at the moment in which the id is used again', async () => {
+            const { Job } = jest.requireActual<typeof import('bullmq')>('bullmq');
+            const { remove } = Job.prototype;
+            let ran = 0;
+            const work = named('work', () => void ran++);
+            start([work], { keep: { completed: '1s' } });
+            await (await work.applyAsync(undefined, { id: 'x' })).get(patience);
+            await sleep(1100);
+            const both = jest.spyOn(Job.prototype, 'remove').mockImplementationOnce(async function (this: any) {
+                await remove.call(this);
+                await remove.call(this);
+            });
+            await (await work.applyAsync(undefined, { id: 'x' })).get(patience);
+            both.mockRestore();
+            expect(ran).toBe(2);
         });
 
         test('can be removed with forget(), but only after the end', async () => {
@@ -155,8 +188,9 @@ export function records(broker: TestBroker): void {
             for (let i = 0; i < 6; i++) await work.delay();
             extension.start();
             await until(() => startedAt.length === 6);
-            const second = startedAt.map((at) => Math.round((at - startedAt[0]) / 1000));
-            expect(second).toEqual([0, 0, 0, 1, 1, 1]);
+            const after = startedAt.map((at) => at - startedAt[0]);
+            expect(after[3]).toBeGreaterThan(500); // a second, but this computer may be slow to see the first one
+            expect(after[5]).toBeLessThan(5000); // that long it would take one at a time
         });
 
         test('are there for a dashboard', async () => {

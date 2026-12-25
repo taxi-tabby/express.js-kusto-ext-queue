@@ -1,8 +1,11 @@
 import { Client } from 'pg';
 import type { Pool } from 'pg';
 import { defineTask, group, queue } from '../../src';
+import { Health } from '../../src/brokers/link';
+import { PostgresLink } from '../../src/brokers/postgres';
+import { Log } from '../../src/log';
 import { TIMING } from '../../src/timing';
-import { on, until, workbench } from '../support/brokers';
+import { on, sleep, until, workbench } from '../support/brokers';
 import { init } from '../support/log';
 
 /** What only concerns PostgreSQL. */
@@ -53,6 +56,19 @@ on('postgres', (broker) => {
         const result = await group(Array.from({ length: 1500 }, (_, n) => work.s(n))).delay();
         TIMING.silenceMs = silenceMs;
         await expect(result.status()).resolves.toMatchObject({ state: 'pending' });
+    });
+
+    // BullMQ takes some out of the pool as well, when a worker is made.
+    test('a connection that breaks while somebody holds it does not take the process with it', async () => {
+        const url = new URL(broker.url);
+        url.searchParams.set('application_name', 'holder');
+        const link = new PostgresLink({ kind: 'postgres', url: url.href, label: 'PostgreSQL' }, new Health('PostgreSQL', new Log()));
+        const holding = link.exclusively('something', async () => {
+            await asOwner((client) => client.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'holder'`));
+            await sleep(200);
+        });
+        await expect(holding).rejects.toThrow();
+        await expect(link.exclusively('something', async () => 'done')).resolves.toBe('done');
     });
 
     async function dropUser(client: Client): Promise<void> {

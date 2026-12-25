@@ -1,5 +1,5 @@
-/** A timer that is to take longer than this ends at once. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
+/** 24.8 days. A timer that is to take longer ends at once. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 

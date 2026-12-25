@@ -1,10 +1,10 @@
 import type { QueueConfig, Settings } from '../definition';
-import { DAY } from '../duration';
 import type { Log } from '../log';
 import { GROUP } from '../runner';
 import type { ActiveJob, StepResults, Verdict } from '../runner';
 import { messageOf, storableText } from '../thrown';
 import type { QueueCounts, TaskState, TaskStatus } from '../types';
+import { MAX_TIMER_MS } from '../wait';
 import { hasExpired, NOT_RUN, slotOf, STEP_OF_MORE, storedId } from './broker';
 import type { Broker, JobRef, NewJob, Working } from './broker';
 
@@ -172,7 +172,7 @@ export class MemoryBroker implements Broker {
             const wait = (): void => {
                 const left = due - Date.now();
                 if (left <= 0) return this.enqueue(entry, 0);
-                entry.timer = setTimeout(wait, Math.min(left, DAY)); // a timer cannot hold more than 24.8 days
+                entry.timer = setTimeout(wait, Math.min(left, MAX_TIMER_MS));
                 entry.timer.unref();
             };
             return wait();
@@ -191,7 +191,7 @@ export class MemoryBroker implements Broker {
                 const waitMs = this.untilNextStart(line);
                 if (waitMs > 0) {
                     clearTimeout(line.timer);
-                    line.timer = setTimeout(() => this.next(line), waitMs);
+                    line.timer = setTimeout(() => this.next(line), Math.min(waitMs, MAX_TIMER_MS));
                     line.timer.unref();
                     return;
                 }

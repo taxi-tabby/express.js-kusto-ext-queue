@@ -193,10 +193,24 @@ export function tasks(broker: TestBroker): void {
             expect(attempts).toBe(1);
         });
 
+        test.each(['bullmq:rateLimitExceeded', 'WaitingError', 'UnrecoverableError'])('an error may also be called %s', async (text) => {
+            let ran = 0;
+            const run = () => {
+                ran++;
+                throw Object.assign(new Error(text), { name: text });
+            };
+            const work = named('work', run, { retries: 1, retryDelay: '100ms' });
+            start([work]);
+            const result = await work.delay();
+            await expect(result.get(patience)).rejects.toMatchObject({ reason: 'failure', message: expect.stringMatching(text) });
+            await expect(result.status()).resolves.toMatchObject({ state: 'failure', attempts: 2, error: expect.stringMatching(text) });
+            expect(ran).toBe(2);
+        });
+
         test('there is no status for an id that does not exist or could not', async () => {
             const work = named('work', () => null);
             open([work]);
-            for (const id of ['nobody', '', 'x'.repeat(5000), '\0', '👍'.slice(0, 1), undefined, { $gt: '' }]) {
+            for (const id of ['nobody', '', 'x'.repeat(5000), '\0', 'a\nb', '👍'.slice(0, 1), undefined, { $gt: '' }]) {
                 await expect(work.asyncResult(id as string).status()).resolves.toBeNull();
             }
             await expect(work.asyncResult('nobody').get(patience)).rejects.toMatchObject({ reason: 'unknown' });

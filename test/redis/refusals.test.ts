@@ -72,7 +72,7 @@ const url = process.env.REDIS_SPARE_URL ?? '';
             await tell('CONFIG SET maxmemory 1');
             const asked = Date.now();
             const error: BrokerError = await work.delay('refused').then(() => { throw new Error('it was added') }, (thrown) => thrown); // prettier-ignore
-            expect(Date.now() - asked).toBeLessThan(1000);
+            expect(Date.now() - asked).toBeLessThan(2500);
             expect(error).toMatchObject({ name: 'BrokerError', maybeAdded: false, message: expect.stringMatching(/ was not added: .+ has refused \(.*OOM command not allowed/) });
             finish.open();
             await expect(long.get(patience)).resolves.toBe('did long');

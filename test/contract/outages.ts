@@ -49,6 +49,34 @@ export function outages(broker: TestBroker): void {
         expect(log.at('Info').filter((message) => /works again/.test(message))).toHaveLength(1);
     });
 
+    test('a task that reports its progress goes on while the broker is away', async () => {
+        TIMING.callMs = 1000;
+        const seen: string[] = [];
+        const away = gate();
+        const work = defineTask<any, any>({
+            name: 'work',
+            timeout: '20s',
+            run: async (_data, { progress }) => {
+                seen.push('started');
+                await away.opened;
+                for (let percent = 1; percent <= 50; percent++) await progress(percent);
+                seen.push('reported');
+                return 'done';
+            },
+        });
+        const { log } = start([work], { broker: line.url });
+        const result = await work.delay();
+        await until(() => seen.length === 1);
+        await line.proxy.down();
+        await until(() => log.at('Error').length > 0);
+        away.open();
+        await until(() => seen.length === 2, 5000);
+        await line.proxy.up();
+        await expect(result.get(patience)).resolves.toBe('done');
+        await expect(result.status()).resolves.toMatchObject({ attempts: 1 });
+        expect(seen).toEqual(['started', 'reported']);
+    });
+
     test('a process that starts before its broker waits for it', async () => {
         await line.proxy.down();
         const { work, ran } = recorder();
@@ -123,6 +151,24 @@ export function outages(broker: TestBroker): void {
         start([second], { broker: line.url });
         await second.asyncResult(result.id).get(patience);
         expect(ran).toEqual(['first 1', 'second 1']);
+    });
+
+    test('a second stop() can shorten the time that the first one has given', async () => {
+        const finish = gate();
+        const { work, ran } = recorder({}, { it: finish.opened });
+        const { extension } = start([work], { broker: line.url });
+        await work.delay('it');
+        await until(() => ran.length === 1);
+        await line.proxy.down();
+        finish.open(); // it ends, but that cannot be recorded
+        const asked = Date.now();
+        const first = extension.stop(20_000);
+        await sleep(100);
+        await expect(extension.stop(0)).resolves.toBe(false);
+        await expect(first).resolves.toBe(false);
+        const took = Date.now() - asked;
+        await line.proxy.up();
+        expect(took).toBeLessThan(5000);
     });
 
     describe('an address that never works', () => {

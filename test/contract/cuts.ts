@@ -1,4 +1,6 @@
-import { group } from '../../src';
+import { defineTask, group } from '../../src';
+import type { TaskContext } from '../../src';
+import { TIMING } from '../../src/timing';
 import { breakable, recorder } from '../support/breakable';
 import { sleep } from '../support/brokers';
 import type { TestBroker } from '../support/brokers';
@@ -49,5 +51,22 @@ export function cuts(broker: TestBroker): void {
             await expect(extension.stop()).resolves.toBe(true);
             expect(log.at('Error').filter((message) => !/cannot be reached/.test(message))).toEqual([]);
         });
+    });
+
+    // The computer itself would find that out only after a quarter of an hour.
+    test('a connection that falls silent is replaced, and what has ended is recorded', async () => {
+        TIMING.silenceMs = 2000;
+        const ran: number[] = [];
+        const run = (_data: unknown, { attempt }: TaskContext) => {
+            ran.push(attempt);
+            line.proxy.forget();
+            return 'done';
+        };
+        const work = defineTask<any, any>({ name: 'work', run });
+        start([work], { broker: line.url });
+        const result = await work.delay();
+        await expect(result.get({ timeout: '12s' })).resolves.toBe('done');
+        await expect(result.status()).resolves.toMatchObject({ state: 'success', attempts: 1 });
+        expect(ran).toEqual([1]);
     });
 }

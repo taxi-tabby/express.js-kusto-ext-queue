@@ -1,6 +1,7 @@
 import type { FlowJob, FlowProducer, Job, Queue } from 'bullmq';
 import type { EventEmitter } from 'events';
 import type { BrokerSettings, Settings } from '../definition';
+import { HOUR } from '../duration';
 import { BrokerError } from '../errors';
 import type { Log } from '../log';
 import { GROUP } from '../runner';
@@ -130,7 +131,8 @@ export class BullBroker implements Broker {
     work(queues: string[], run: (job: ActiveJob) => Promise<Verdict>): Working {
         const { settings, health, log } = this;
         const names = new Map(queues.map((name) => [name, this.fullName(name)]));
-        return new BullWorking({ names, link: this.connection(), open: () => this.open(), settings, health, log, run });
+        const removeExpired = (queue: string) => this.removeExpired(queue);
+        return new BullWorking({ names, link: this.connection(), open: () => this.open(), settings, health, log, run, removeExpired });
     }
 
     stopped(): void {} // the tasks wait in the broker
@@ -197,6 +199,8 @@ export class BullBroker implements Broker {
         const { problem } = this.health;
         const { reason, cause } = last ?? { reason: 'cannot be reached', cause: problem };
         const message = `${mayHaveWorked ? unknown : failed}: ${this.label} ${reason}${cause ? ` (${messageOf(cause)})` : ''}`;
+        // Before version 6.1 `ioredis` attaches the command with the password to an error, and somebody will log it.
+        if (cause) delete (cause as { command?: unknown }).command;
         throw new BrokerError(message, { cause }, taskId, mayHaveWorked);
     }
 
@@ -219,9 +223,24 @@ export class BullBroker implements Broker {
         return this.connection().exclusively(`${this.fullName(job.queue)}:${storedId(job)}`, async () => {
             const found = await this.load(opened, job);
             if (found && !found.expired) return;
-            await found?.job.remove();
+            if (found) await this.removeAs('ended', opened, found.job); // BullMQ can have done it in the meantime
             await this.insert(opened, job);
         });
+    }
+
+    /** Never rejects. */
+    private async removeExpired(queue: string): Promise<void> {
+        const link = this.connection();
+        const { completedMs, failedMs } = this.settings.keep;
+        try {
+            await this.call({ failed: `old records of queue "${queue}" were not removed`, extraMs: TIMING.sweepMs }, async ({ queues }) => {
+                await link.removeOld(queues.get(queue)!, 'completed', Date.now() - completedMs);
+                await link.removeOld(queues.get(queue)!, 'failed', Date.now() - failedMs);
+            });
+        } catch (thrown) {
+            const { message, cause } = toError(thrown); // that the broker is away has been reported
+            if (cause && link.failureOf(cause) === 'refused') this.log.sometimes('Warn', `old records of ${queue}`, HOUR, message);
+        }
     }
 
     /** `false` if it was too late: it is running, or it has run since its state was read. */

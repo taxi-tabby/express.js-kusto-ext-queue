@@ -1,5 +1,6 @@
 import { chain, defineTask } from '../../src';
 import type { QueueExtension, TaskOptions } from '../../src';
+import { TIMING } from '../../src/timing';
 import { gate, sleep, until, workbench } from '../support/brokers';
 import type { TestBroker } from '../support/brokers';
 
@@ -180,6 +181,24 @@ export function workers(broker: TestBroker): void {
         start(create('worker'), { queues });
         await results[0].get(patience);
         expect(ran).toEqual(['heavy by heavy worker', 'default by worker']);
+    });
+
+    test('a step whose worker comes only when the record of the failure is gone fails all the same', async () => {
+        const { sweepMs } = TIMING;
+        TIMING.sweepMs = 200;
+        const create = () => [named('first', () => Promise.reject(new Error('no'))), named('last', () => 'ran', { queue: 'heavy' })];
+        const options = { queues: { heavy: {} }, keep: { failed: '2s' } } as const;
+        const [first, last] = create();
+        const { extension } = start([first, last], { ...options, worker: 'default' });
+        TIMING.sweepMs = sweepMs;
+        const result = await chain(first.s(), last.s()).delay();
+        const [queue] = await extension.queues();
+        const id = `first/${result.id}.p1`;
+        await until(async () => (await queue.getJobState(id)) === 'failed');
+        await until(async () => !(await queue.getJob(id)));
+        await expect(result.status()).resolves.toMatchObject({ state: 'pending' });
+        start(create(), { ...options, worker: 'heavy' });
+        await expect(result.get(patience)).rejects.toThrow(/ failed: first$/);
     });
 
     test('a task that this version does not know waits for one that does', async () => {

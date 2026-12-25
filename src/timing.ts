@@ -15,6 +15,8 @@ export const TIMING = {
     stalledCheckMs: 15 * SECOND,
     /** How often to try again to record what has ended while the broker is away. */
     recordAgainMs: SECOND,
+    /** How often records that have expired are removed. */
+    sweepMs: MINUTE,
     /** How long a function may take to react to its `signal`: at the end of `timeout`, and when the server stops. */
     timeoutGraceMs: 5 * SECOND,
     stopGraceMs: SECOND,

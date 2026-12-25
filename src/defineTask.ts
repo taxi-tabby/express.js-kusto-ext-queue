@@ -2,15 +2,15 @@ import { randomUUID } from 'crypto';
 import { types } from 'util';
 import type { App } from './app';
 import { Step } from './canvas';
-import { DAY, readDuration } from './duration';
+import { checkDelay, readDuration } from './duration';
 import { jsonProblem, textProblem } from './json';
 import { Result } from './result';
 import { briefly } from './thrown';
 import type { ApplyOptions, CheckedTaskOptions, DataArgument, Signature, Task, TaskOptions, TaskResult } from './types';
 
-/** Beyond that it is a mistake in a calculation, and Redis loses precision. */
-const MAX_DELAY_MS = 3653 * DAY;
 const MAX_ID_LENGTH = 200;
+/** Ids are written in the log, where such characters could pretend to be another line. */
+const CONTROL = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 
 /**
  * Define a task: `export default defineTask({ name: 'mail.send', run: async ({ to }: { to: string }) => … })`.
@@ -92,10 +92,9 @@ function readApplyOptions({ countdown, eta, id }: ApplyOptions): { id: string | 
         if (!types.isDate(eta) || Number.isNaN(eta.getTime())) throw new Error(`eta must be a valid Date, got ${briefly(eta)}`);
         delayMs = Math.max(0, eta.getTime() - Date.now());
     }
-    if (delayMs > MAX_DELAY_MS) throw new Error('it can wait at most 10 years');
     const problem = id === undefined ? null : idProblem(id);
     if (problem) throw new Error(problem);
-    return { id, delayMs };
+    return { id, delayMs: checkDelay(eta === undefined ? 'countdown' : 'the time until eta', delayMs) };
 }
 
 /** Why something cannot be the id of a task, or `null`. */
@@ -103,6 +102,6 @@ export function idProblem(id: unknown): string | null {
     if (typeof id !== 'string' || id === '' || id.length > MAX_ID_LENGTH) {
         return `id must be text of 1 to ${MAX_ID_LENGTH} characters, got ${briefly(typeof id === 'string' ? id.slice(0, 20) : id)}`;
     }
-    const problem = textProblem(id);
+    const problem = textProblem(id) ?? (CONTROL.test(id) ? 'contains a line break or another control character' : null);
     return problem && `id ${problem}`;
 }

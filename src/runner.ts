@@ -6,6 +6,7 @@ import type { Log } from './log';
 import { toError } from './thrown';
 import { TIMING } from './timing';
 import type { TaskContext, TaskLog } from './types';
+import { within } from './wait';
 
 /** The name of the job that waits for the members of a `group`. No task can have it. */
 export const GROUP = '(group)';
@@ -127,6 +128,9 @@ class Attempt {
     private timer: NodeJS.Timeout | undefined;
     private unsaved: { value: unknown } | undefined;
     private saving: Promise<void> | undefined;
+    /** The same, but not for longer than a task may be held up. */
+    private saved: Promise<void> = Promise.resolve();
+    private hasComplained = false;
 
     constructor(
         private readonly task: TaskSettings,
@@ -250,7 +254,7 @@ class Attempt {
         return { kind: 'failure', error: new Error(`${error.message} (it asked for another try, but ${why})`, { cause: error }) };
     }
 
-    /** Never rejects: a task must not fail because of its progress. */
+    /** Never rejects, and never takes long: a task must not fail because of its progress, nor run into its `timeout`. */
     private readonly progress = (value: unknown): Promise<void> => {
         if (this.decided) return Promise.resolve();
         const problem = jsonProblem(value, 'progress');
@@ -259,7 +263,11 @@ class Attempt {
             return Promise.resolve();
         }
         this.unsaved = { value: JSON.parse(JSON.stringify(value)) };
-        return (this.saving ??= this.save());
+        if (!this.saving) {
+            this.saving = this.save();
+            this.saved = within(TIMING.callMs, this.saving);
+        }
+        return this.saved;
     };
 
     /** One at a time, because a broker can mix up the order, and only the newest, because a loop can be faster than the broker. */
@@ -270,7 +278,8 @@ class Attempt {
             try {
                 await this.job.saveProgress(value);
             } catch (error) {
-                this.say('Warn', 'its progress could not be saved', toError(error));
+                if (!this.hasComplained) this.say('Warn', 'its progress could not be saved', toError(error));
+                this.hasComplained = true;
             }
         }
         this.saving = undefined;

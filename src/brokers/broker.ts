@@ -78,5 +78,8 @@ export const isEnd = (state: TaskState): boolean => state === 'success' || state
 
 export const STEP_OF_MORE = 'is a step of a chain or a group, which can only be removed as a whole';
 
-/** The beginning of the reason why a step never ran. The rest is the task that failed first, and why it did. */
+/**
+ * The beginning of the reason why a step never ran. The rest is the task that failed first, and why it did.
+ * It is stored and then recognized, maybe by another version, so it has to stay as it is.
+ */
 export const NOT_RUN = 'not run, because a step before it failed: ';

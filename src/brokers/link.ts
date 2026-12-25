@@ -1,4 +1,4 @@
-import type { BackendFactory, QueueBaseOptions } from 'bullmq';
+import type { BackendFactory, Queue, QueueBaseOptions } from 'bullmq';
 import type { Log } from '../log';
 import { messageOf } from '../thrown';
 
@@ -27,7 +27,15 @@ export interface Link {
     renew(): void;
     /** Run something while no other process does the same. */
     exclusively<T>(name: string, work: () => Promise<T>): Promise<T>;
+    /**
+     * Remove the records of tasks that ended before a time. The server has to compare it itself: a task that has
+     * just been added again has the same id. The results that a step still waits for must stay.
+     */
+    removeOld(queue: Queue, ended: 'completed' | 'failed', before: number): Promise<void>;
 }
+
+/** How many records are removed at a time, so that the server can go on with other things in between. */
+export const REMOVED_AT_ONCE = 1000;
 
 /** The server itself has said this: PostgreSQL adds a severity, and `ioredis` has a class for it. */
 export function isAnswer(error: unknown): error is Error & { code?: string } {

@@ -53,6 +53,11 @@ export class TcpProxy {
         for (const pair of this.pairs) for (const socket of pair) holding ? socket.pause() : socket.resume();
     }
 
+    /** Forgets the connections that are open, but does not close them, like a router that was started anew. Later ones work. */
+    forget(): void {
+        for (const pair of this.pairs) for (const socket of pair) socket.pause();
+    }
+
     /** Cuts the first connection on which `text` is sent. Resolves when that has happened. */
     cut(text: string, moment: Moment): Promise<void> {
         return new Promise((resolve) => (this.trap = { text, moment, sprung: resolve }));

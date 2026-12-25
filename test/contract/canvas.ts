@@ -1,14 +1,17 @@
 import { chain, chord, defineTask, group } from '../../src';
 import type { TaskOptions } from '../../src';
+import { TIMING } from '../../src/timing';
 import { gate, sleep, until, workbench } from '../support/brokers';
 import type { TestBroker } from '../support/brokers';
 
+const { sweepMs } = TIMING;
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
 const patience = { timeout: '10s' } as const;
 
 /** The same for tasks that wait for each other. */
 export function canvas(broker: TestBroker): void {
     const { open, start } = workbench(broker);
+    afterEach(() => void (TIMING.sweepMs = sweepMs));
     const named = (name: string, run: TaskOptions<any, any>['run'], options: Partial<TaskOptions<any, any>> = {}) =>
         defineTask<any, any>({ name, run, ...options });
 
@@ -193,15 +196,19 @@ export function canvas(broker: TestBroker): void {
         });
     });
 
-    test('a step that waits longer than results are kept still gets them', async () => {
+    test.each(['another task ends', 'nothing else happens'])('a step that waits longer than results are kept still gets them when %s', async (what) => {
+        const alone = what !== 'another task ends';
+        TIMING.sweepMs = alone ? 200 : sweepMs;
         const slow = gate();
         const quick = named('quick', (n: number) => n);
         const wait = named('wait', () => slow.opened.then(() => 'slow'));
-        start([quick, wait], { keep: { completed: '1s' } });
+        const { extension } = start([quick, wait], { keep: { completed: '1s' } });
         const result = await group([quick.s(1), wait.s()]).delay();
         await until(async () => ((await result.status())!.progress as any).done === 1);
         await sleep(1100);
-        await (await quick.delay(2)).get(patience); // old records are removed when another task ends
+        if (!alone) await (await quick.delay(2)).get(patience);
+        const [queue] = await extension.queues();
+        if (queue) await until(async () => !(await queue.getJob(`quick/${result.id}.0`)));
         await expect(quick.asyncResult(`${result.id}.0`).status()).resolves.toBeNull();
         await expect(result.status()).resolves.toMatchObject({ progress: { done: 1, failed: 0, total: 2 } });
         slow.open();
