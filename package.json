@@ -1,6 +1,6 @@
 {
   "name": "@expressjs-kusto/queue",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Task queue extension for the Express.js-Kusto framework — Celery-style background tasks on Redis or PostgreSQL, with retries, chains and groups.",
   "keywords": [
     "express",
