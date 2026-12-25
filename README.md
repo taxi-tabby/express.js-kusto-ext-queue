@@ -21,6 +21,8 @@ npm install @expressjs-kusto/queue ioredis   # for Redis or Valkey
 npm install @expressjs-kusto/queue pg        # for PostgreSQL
 ```
 
+If your project already has `ioredis` or `pg`, it must be at least version 5.4.2 or 8.13.
+
 ### 1. Define a task
 
 ```typescript
@@ -61,7 +63,7 @@ Tasks are imported and listed by hand because the production build is one bundle
 runtime.
 
 Everything is checked at boot. A duplicate name, an unknown queue or an address that makes no sense refuses to boot,
-with one message that lists all problems. The work begins when the server is listening, so `kusto extensions build` and
+with a message that lists what is wrong. The work begins when the server is listening, so `kusto extensions build` and
 other scripts that load this file run no tasks. The build does load your task files, though: open connections when a
 task first needs them, not at the top of the file, or the open connection keeps the build from ending.
 
@@ -70,7 +72,7 @@ task first needs them, not at the top of the file, or the open connection keeps 
 | `QUEUE_BROKER` | |
 |---|---|
 | `redis://user:password@host:6379/0` | [Redis](#redis) or Valkey. With TLS: `rediss://…`. |
-| `postgres://user:password@host:5432/app` | [PostgreSQL](#postgresql). It can be the database of your app, and the address you give Prisma works as it is. |
+| `postgres://user:password@host:5432/app` | [PostgreSQL](#postgresql). It can be the database of your app, and the address you give Prisma works as it is. With TLS: `…/app?sslmode=verify-full`. |
 | not set | In memory. Waiting tasks are lost when the process ends, so with `NODE_ENV=production` the server refuses to start. |
 | `memory` | The same, but you have said that you mean it: it starts in production too. |
 
@@ -120,7 +122,7 @@ Without this no task is lost either, but one that was running starts again from 
 | `name` | Unique. Made of `a-z`, `A-Z`, `0-9` and `_ . -`. Waiting tasks are found by it, so think twice before you change it. | required |
 | `run(data, context)` | The work. May be async. What it returns is the result. | required |
 | `retries` | How often to try again after a failure. | `0` |
-| `retryDelay` | The wait before the first retry. It doubles each time, up to an hour, and is cut by up to half at random. | `'5s'` |
+| `retryDelay` | The wait before the first retry. It doubles each time, up to an hour, and is cut by up to half at random. Only with `retries`. | `'5s'` |
 | `timeout` | Time limit of one attempt, up to `'24d'`. | none |
 | `once` | `true`: never start it a second time. See [Tasks can run twice](#tasks-can-run-twice). | `false` |
 | `queue` | The queue it goes into. See [Queues and workers](#queues-and-workers). | `'default'` |
@@ -136,12 +138,12 @@ is refused, because it is nearly always meant to be seconds.
 | `attempt` | `1`, after a failure `2`, and so on. |
 | `previous` | What the step before it has returned. See [Several steps](#several-steps). |
 | `signal` | `AbortSignal`, aborted on timeout and when `stop()` runs out of time. |
-| `progress(value)` | Lets `status()` show how far it is. Call it as often as you like. It never throws. |
+| `progress(value)` | Lets `status()` show how far it is. Call it as often as you like. It never throws, and never waits longer than five seconds for the broker. |
 | `log` | The framework logger: `log.Debug`, `log.Info`, `log.Warn` and `log.Error`. |
 
 **Data and results must be JSON.** With a `Date`, `bigint`, `Map`, `Buffer` or function in them the file does not
-compile, and what the compiler cannot see is checked at run time. Give a task the id of a record rather than the record:
-it may run much later.
+compile, and what the compiler cannot see is checked at run time. A task without data is added with `delay()`, not
+`delay(null)`. Give a task the id of a record rather than the record: it may run much later.
 
 **The options are those of the process that runs the task,** not of the one that has added it. So a new version also
 changes how waiting tasks are done.
@@ -160,8 +162,8 @@ await sendMail.applyAsync({ to, subject }, { id: `welcome-${user.id}` }); // onl
 ```
 
 **With an `id` a task is added only once,** however many servers try. After that `applyAsync()` adds nothing and returns
-the one that is there, also when it has already ended, for as long as its record is [kept](#results). Without one, a
-task gets a random UUID.
+the one that is there, also when it has already ended, for as long as its record is [kept](#results). An id is text of up
+to 200 characters without line breaks. A task that is given none gets a random UUID.
 
 **If the broker is away,** `delay()` rejects with a `BrokerError` after five seconds at the latest, and the task does not
 turn up later. Only if the connection broke before the answer came does nobody know: then `maybeAdded` is `true`. Adding
@@ -218,7 +220,9 @@ const router = new ExpressRouter();
 // Whoever knows the id can read the result. Check here whether they may.
 router.GET(async (req, res) => {
     const status = await makeReport.asyncResult(String(req.params.id)).status();
-    res.status(status ? 200 : 404).json(status);
+    // Without `error`: that is written for you, and can say more than a client should know.
+    const answer = status && { state: status.state, progress: status.progress, result: status.result };
+    res.status(status ? 200 : 404).json(answer);
 });
 
 export default router.build();
@@ -259,8 +263,12 @@ too late.
 
 **`forget()`** removes the record of a task that has ended, so that its `id` can be used again.
 
+If the broker is away, these calls reject with a `BrokerError` after five seconds, and `get()` at the end of its
+`timeout`.
+
 Records are kept for an hour, and for 7 days if the task has failed. `queue({ keep: { completed: '1d', failed: '30d' } })`
-changes that.
+changes that. After that they are gone for `status()` at once, and a process that works on the queue removes them within
+a minute.
 
 ## When a task fails
 
@@ -277,11 +285,15 @@ changes that.
 
 ### Tasks can run twice
 
-When a process dies in the middle of a task, nobody can tell how far it got. The same goes for a process that has lost
-the broker for more than 30 seconds. The task is then run again from the beginning, because most work is better done
-twice than not at all. So write tasks in a way that a second run does no harm: look first whether the invoice is already
-there, or give the other service a key that it accepts only once. The `id` of the task is a good one, because it stays
-the same.
+When a process dies in the middle of a task, nobody can tell how far it got. The same goes for:
+
+- a process that has lost the broker for more than 30 seconds, or that a long computation has kept from answering for as
+  long,
+- a task that is still running when [`stop()`](#shutdown) runs out of time, even if it then returns.
+
+The task is then run again from the beginning, because most work is better done twice than not at all. So write tasks in a
+way that a second run does no harm: look first whether the invoice is already there, or give the other service a key that
+it accepts only once. The `id` of the task is a good one, because it stays the same.
 
 If that is not possible, use `once: true`. Such a task is never started a second time, and can have no `retries`. If its
 process dies, or it has not ended when the server stops, it is marked as failed, and `error` says that it is unknown
@@ -309,7 +321,8 @@ await chord(pages.map((page) => render.s({ page })), merge.s({ name })).delay();
   names the task that failed first, and why.
 - **A group** waits until all have ended, and has failed if one of them has. `group.asyncResult(id)` finds it again.
 - **A chord** fails at once, and its last step does not run. The others are still done.
-- **`chain` and `chord` return their last task.** Its `revoke()` removes all steps, or none if one of them is running.
+- **`chain` and `chord` return their last task.** Its `revoke()` removes all steps, or none if one of them is running. For
+  a single step `revoke()` and `forget()` throw an error.
 - **Only the first step of a chain can be a group or a chord.** To split up in the middle, let a task do it:
   `await chord(…).delay()`.
 - At most 500 steps can follow one another, and 10,000 can be added at once. PostgreSQL needs about a second to add 2,000
@@ -334,14 +347,15 @@ export default queue({
 |---|---|---|
 | `tasks` | The tasks. | required |
 | `broker` | See [above](#3-say-where-the-tasks-are-kept). | memory, but not in production |
-| `worker` | The queues that this process works on: `'heavy'`, `'default,heavy'`, or `'off'` for none. | all |
+| `worker` | The queues that this process works on: `'heavy'`, `'default,heavy'`, or `'off'` for none. Not with tasks in memory. | all |
 | `queues` | Name and settings of each queue. `default` is always there. | |
 | `queues.*.concurrency` | How many of its tasks one process does at a time. | `5` |
 | `queues.*.rateLimit` | At most `max` starts in the time `per`, by all processes together. | none |
 | `keep` | How long records are kept: `{ completed, failed }`. | `'1h'` and `'7d'` |
 | `namespace` | Goes in front of the queue names, for services or stages that share a broker. | none |
 
-A queue of their own keeps slow tasks from holding up the quick ones.
+A queue of their own keeps slow tasks from holding up the quick ones. Before you rename a queue or take it away, wait
+until it is empty: nobody works on what is left in it.
 
 **Web servers and workers can be separate processes.** They run the same build:
 
@@ -438,15 +452,19 @@ router.USE([connect, adapter.getRouter()]);
 export default router.build();
 ```
 
+A task that has failed can be tried again there. For a step that comes too late for the steps after it, which have failed
+as well: add the chain again instead.
+
 `tasks.queues()` returns the [queues of BullMQ](https://docs.bullmq.io/guide/queues), for this and other tools. There are
 none when the tasks are in memory. A task that is added there, and not by `delay()`, runs too, but `asyncResult()` does
 not find it.
 
 ## Shutdown
 
-`tasks.stop(graceMs?)` takes no more tasks and waits for the running ones. After the grace it aborts their `signal` and
-gives them one more second. What has not ended by then goes back to the front of the queue, for another process, and the
-attempt does not count. It resolves to `true` if every task has ended by itself.
+`tasks.stop(graceMs?)` takes no more tasks and waits for the running ones. It resolves to `true` if all of them have ended
+in time. After the grace it aborts their `signal` and gives them one more second to break off. Then they go back to the
+front of the queue, for another process, and the attempt does not count. That goes for a task that returns in this second
+too, because nobody can tell whether it has finished its work or broken it off.
 
 The grace is `SHUTDOWN_DRAIN_MS`, or 25 seconds, the same as for `app.drain()`, and the two wait at the same time. Keep it
 a few seconds below what your platform allows between SIGTERM and SIGKILL: Kubernetes waits 30 seconds, but `docker stop`
