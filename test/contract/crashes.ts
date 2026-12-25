@@ -61,6 +61,30 @@ export function crashes(broker: TestBroker): void {
         expect(log.at('Error')).toEqual([expect.stringMatching(/^\[queue\] pay \(.+\): not run again, it is a `once` task$/)]);
     });
 
+    test('a `once` task whose process has died runs again if somebody decides so in a dashboard, but not twice', async () => {
+        const { task } = recorder('pay', { once: true });
+        const { extension } = open([task]);
+        const result = await task.delay('pay');
+        const [queue] = await extension.queues();
+        const again = async () => (await queue.getJob(`pay/${result.id}`))!.retry();
+
+        for (const start_ of [() => undefined, again]) {
+            await start_();
+            const victim = run('run');
+            await until(() => /started pay/.test(victim.out), 20_000);
+            victim.child.kill('SIGKILL');
+            const { ran, task: other } = recorder('pay', { once: true });
+            const { extension: worker } = start([other]);
+            await expect(result.get(patience)).rejects.toThrow(/ failed: unknown whether it has ended: the process that ran it died or lost the broker$/);
+            expect(ran).toEqual([]);
+            await worker.stop();
+        }
+        await again();
+        const { task: last } = recorder('pay', { once: true });
+        start([last]);
+        await expect(result.get(patience)).resolves.toBe('did pay');
+    });
+
     test('a task that takes its process with it for the fourth time is given up', async () => {
         const { task } = recorder('work');
         open([task]);

@@ -33,7 +33,7 @@ function jobOf(job: Partial<ActiveJob> = {}): ActiveJob {
         data: { to: 'secret@example.com' },
         attempt: 1,
         putOff: 0,
-        interrupted: false,
+        interrupted: async () => false,
         results: async (): Promise<StepResults> => ({ values: {}, failures: {} }),
         saveProgress: async () => undefined,
         ...job,
@@ -224,14 +224,26 @@ describe('once', () => {
     test('does not run again what may have run before', async () => {
         const run = jest.fn();
         const { lines, run: attempt } = setup({ once: true, run });
-        await expect(attempt({ interrupted: true })).resolves.toEqual(failure(expect.stringMatching(/unknown whether .* ended/)));
+        await expect(attempt({ interrupted: async () => true })).resolves.toEqual(failure(expect.stringMatching(/unknown whether .* ended/)));
         expect(run).not.toHaveBeenCalled();
         expect(lines.at('Error')).toHaveLength(1);
         await expect(attempt()).resolves.toEqual({ kind: 'success', result: null });
     });
 
-    test('other tasks run again', async () => {
-        await expect(setup().run({ interrupted: true })).resolves.toEqual({ kind: 'success', result: 'ok' });
+    test('goes back if the server stops before that is known', async () => {
+        const run = jest.fn();
+        const { runner, run: attempt } = setup({ once: true, run });
+        const verdict = attempt({ interrupted: () => new Promise((resolve) => setTimeout(() => resolve(false), 100)) });
+        runner.takeNoMore();
+        await jest.advanceTimersByTimeAsync(100);
+        await expect(verdict).resolves.toEqual({ kind: 'back' });
+        expect(run).not.toHaveBeenCalled();
+    });
+
+    test('other tasks run again, without asking', async () => {
+        const interrupted = jest.fn(async () => true);
+        await expect(setup().run({ interrupted })).resolves.toEqual({ kind: 'success', result: 'ok' });
+        expect(interrupted).not.toHaveBeenCalled();
     });
 
     test('cannot ask for a retry', async () => {

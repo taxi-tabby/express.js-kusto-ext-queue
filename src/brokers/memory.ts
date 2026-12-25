@@ -224,7 +224,7 @@ export class MemoryBroker implements Broker {
             data: JSON.parse(entry.data),
             attempt: entry.attempts,
             putOff: entry.putOff,
-            interrupted: false,
+            interrupted: async () => false,
             results: async () => copy(entry.results),
             saveProgress: async (value) => void (entry.progress = value),
         });

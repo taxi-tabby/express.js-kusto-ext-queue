@@ -26,8 +26,8 @@ export interface ActiveJob {
     readonly attempt: number;
     /** How often it was put off because no version knew the task. */
     readonly putOff: number;
-    /** It had been started before by a process that died, or that lost the broker. */
-    readonly interrupted: boolean;
+    /** Whether the process that had started it died, or lost the broker. For each time that happens it says so once. */
+    interrupted(): Promise<boolean>;
     results(): Promise<StepResults>;
     saveProgress(value: unknown): Promise<void>;
 }
@@ -52,14 +52,14 @@ export class Runner {
 
     /** Never rejects. */
     async run(job: ActiveJob): Promise<Verdict> {
-        if (this.closed) return { kind: 'back' };
         const task = job.name === GROUP ? END_OF_GROUP : this.tasks.get(job.name);
-        if (!task) return this.putOff(job);
-        if (task.once && job.interrupted) {
+        if (task?.once && (await job.interrupted())) {
             const error = new Error('unknown whether it has ended: the process that ran it died or lost the broker');
             this.log.write('Error', `${task.name} (${job.id}): not run again, it is a \`once\` task`, error);
             return { kind: 'failure', error };
         }
+        if (this.closed) return { kind: 'back' };
+        if (!task) return this.putOff(job);
         const attempt = new Attempt(task, job, this.log);
         this.attempts.add(attempt);
         const verdict = await attempt.verdict;

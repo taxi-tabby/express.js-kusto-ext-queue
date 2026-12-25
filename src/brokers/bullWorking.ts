@@ -1,4 +1,4 @@
-import type { Job, Worker, WorkerOptions } from 'bullmq';
+import type { Job, Queue, Worker, WorkerOptions } from 'bullmq';
 import type { Settings } from '../definition';
 import { HOUR } from '../duration';
 import { NoRetry } from '../errors';
@@ -178,7 +178,7 @@ export class BullWorking implements Working {
             data: noData ? null : job.data,
             attempt: job.attemptsMade + 1,
             putOff: Math.max(0, job.attemptsStarted - job.attemptsMade - job.stalledCounter - 1),
-            interrupted: job.stalledCounter > 0,
+            interrupted: () => this.wasInterrupted(job).catch(() => true),
             results: async () => {
                 if (steps === 0) return { values: {}, failures: {} };
                 const results = await this.untilAnswered(() => resultsBefore(job));
@@ -189,6 +189,19 @@ export class BullWorking implements Working {
             },
             saveProgress: (value) => job.updateProgress(value as object),
         };
+    }
+
+    /**
+     * BullMQ counts how often this has happened, and the count stays when somebody lets a failed task run again in a
+     * dashboard. So each time is noted in the log of the task, which a dashboard shows as well.
+     */
+    private async wasInterrupted(job: Job): Promise<boolean> {
+        if (job.stalledCounter === 0) return false;
+        const note = `the process that ran it died or lost the broker (${job.stalledCounter})`;
+        const { logs } = await this.untilAnswered(async () => (await this.queueNamed(job.queueName))!.getJobLogs(job.id!));
+        if (logs.includes(note)) return false;
+        await this.untilAnswered(() => job.log(note));
+        return true;
     }
 
     /** With a text that every broker can store, and without a name that means something to BullMQ. */
@@ -221,17 +234,21 @@ export class BullWorking implements Working {
 
     /** BullMQ fails this task without running it, and only says which step before it has failed. */
     private async explain(job: Job): Promise<void> {
-        const { open, log } = this.parts;
+        const { log } = this.parts;
         const [, name, id] = /^child (?:bull:)?([^:]+):(.+) failed$/.exec(job.deferredFailure) ?? [];
         if (id === undefined) {
             job.deferredFailure = DIED;
             return log.write('Error', `${titleOf(job.id!)}: ${DIED}`);
         }
-        const { queues } = await open();
-        const queue = [...queues.values()].find((queue) => queue.name === name);
-        const step = await this.untilAnswered(async () => queue?.getJob(id)).catch(() => undefined);
+        const step = await this.untilAnswered(async () => (await this.queueNamed(name))?.getJob(id)).catch(() => undefined);
         job.deferredFailure = NOT_RUN + (step ? firstReason(step.name, step.failedReason) : nameOf(id));
         log.write('Warn', `${titleOf(job.id!)}: ${job.deferredFailure}`);
+    }
+
+    /** By its name in the broker. */
+    private async queueNamed(name: string): Promise<Queue | undefined> {
+        const { queues } = await this.parts.open();
+        return [...queues.values()].find((queue) => queue.name === name);
     }
 }
 
