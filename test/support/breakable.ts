@@ -7,7 +7,7 @@ import { TcpProxy } from './tcpProxy';
 
 /** A workbench, and a connection to its broker that can be broken. */
 export function breakable(broker: TestBroker) {
-    const { start } = workbench(broker);
+    const { open, start } = workbench(broker);
     const usual = { ...TIMING };
     const line = {} as { proxy: TcpProxy; url: string };
     beforeEach(async () => void Object.assign(line, await TcpProxy.before(broker.url)));
@@ -15,7 +15,7 @@ export function breakable(broker: TestBroker) {
         await line.proxy.down(); // after the workbench, which cleans up through it
         Object.assign(TIMING, usual);
     });
-    return { start, line };
+    return { open, start, line };
 }
 
 /** Saves time where it is clear that there will be no answer. */

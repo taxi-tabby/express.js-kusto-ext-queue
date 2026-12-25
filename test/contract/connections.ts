@@ -6,9 +6,25 @@ const patience = { timeout: '15s' } as const;
 
 /** What stays open would keep the process running. */
 export function connections(broker: TestBroker): void {
-    const { start, line } = breakable(broker);
+    const { open, start, line } = breakable(broker);
     const queues = { default: {}, heavy: {} };
     const adding = broker.name === 'redis' ? 1 : 0; // the pool of PostgreSQL closes what it does not need
+
+    test('a process opens as many of them as the README says', async () => {
+        const [adds, works] = broker.name === 'redis' ? [1, 4] : [4, 6];
+        const { work } = recorder();
+        const { extension } = open([work], { broker: line.url, queues });
+        await work.delay('first'); // PostgreSQL has another one until the tables are there
+        let most = 0;
+        const watch = setInterval(() => (most = Math.max(most, line.proxy.connections)), 1);
+        const addMany = () => Promise.all(Array.from({ length: 100 }, (_, n) => work.delay(`${n}`)));
+        await addMany();
+        expect(most).toBe(adds);
+        extension.start();
+        await Promise.all((await addMany()).map((result) => result.get(patience)));
+        clearInterval(watch);
+        expect(most).toBe(works);
+    });
 
     test('stop() closes the connections of the workers', async () => {
         const { work } = recorder();
