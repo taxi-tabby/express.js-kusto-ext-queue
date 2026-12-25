@@ -13,7 +13,7 @@ export const TIMING = {
     /** How long a worker that no longer answers keeps its tasks, and how often the others look for such tasks. */
     lockMs: 30 * SECOND,
     stalledCheckMs: 15 * SECOND,
-    /** How often to try again to record what has ended while the broker is away. */
+    /** How often to try again while the broker is away: to record what has ended, and to connect, but that becomes rarer. */
     recordAgainMs: SECOND,
     /** How often records that have expired are removed. */
     sweepMs: MINUTE,

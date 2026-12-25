@@ -76,6 +76,8 @@ task first needs them, not at the top of the file, or the open connection keeps 
 | not set | In memory. Waiting tasks are lost when the process ends, so with `NODE_ENV=production` the server refuses to start. |
 | `memory` | The same, but you have said that you mean it: it starts in production too. |
 
+A server also starts while its broker is away. It goes on trying to reach it, about every ten seconds in the end.
+
 ### 4. Add it in a route
 
 ```typescript
@@ -273,7 +275,8 @@ a minute.
 ## When a task fails
 
 - **It throws or rejects:** it is tried again as often as `retries` says. The log has a warning for each failed attempt
-  and an error for the last one, with the causes, but never with the data.
+  and an error for the last one, with the causes, but never with the data. What goes well is only logged at the level
+  `Debug`.
 - **It knows better:** `throw new Retry({ countdown: '10m' })` chooses the wait before the next attempt, and
   `throw new NoRetry('there is no such address')` gives up at once.
 - **It takes longer than `timeout`:** its `signal` is aborted, and the attempt has failed.
@@ -281,7 +284,7 @@ a minute.
   times is given up.
 - **The broker is away when it ends:** the end is recorded as soon as the broker is back.
 - **Nobody knows it:** during a deployment an old version can get a task that only the new one has. It is put back and
-  waits, for up to a day.
+  waits for a version that knows it. After a day it is given up.
 
 ### Tasks can run twice
 
@@ -461,14 +464,15 @@ not find it.
 
 ## Shutdown
 
-`tasks.stop(graceMs?)` takes no more tasks and waits for the running ones. It resolves to `true` if all of them have ended
-in time. After the grace it aborts their `signal` and gives them one more second to break off. Then they go back to the
-front of the queue, for another process, and the attempt does not count. That goes for a task that returns in this second
-too, because nobody can tell whether it has finished its work or broken it off.
+`tasks.stop()` takes no more tasks and waits for the running ones. It resolves to `true` if all of them have ended in
+time. After the grace it aborts their `signal` and gives them one more second to break off. Then they go back to the front
+of the queue, for another process, and the attempt does not count. That goes for a task that returns in this second too,
+because nobody can tell whether it has finished its work or broken it off.
 
-The grace is `SHUTDOWN_DRAIN_MS`, or 25 seconds, the same as for `app.drain()`, and the two wait at the same time. Keep it
-a few seconds below what your platform allows between SIGTERM and SIGKILL: Kubernetes waits 30 seconds, but `docker stop`
-only 10. If the broker is away, `stop()` takes up to three seconds longer than the grace.
+The grace is `SHUTDOWN_DRAIN_MS`, or 25 seconds, the same as for `app.drain()`, and the two wait at the same time.
+`tasks.stop('5s')` gives another one. Keep it a few seconds below what your platform allows between SIGTERM and SIGKILL:
+Kubernetes waits 30 seconds, but `docker stop` only 10. If the broker is away, `stop()` takes up to three seconds longer
+than the grace.
 
 Tasks can still be added after `stop()`, by the requests that `app.drain()` waits for. `tasks.start()` goes on with the
 work.
