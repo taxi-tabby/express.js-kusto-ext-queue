@@ -60,7 +60,11 @@ export class PostgresLink implements Link {
         };
         const { Pool } = loadPg();
         this.pool = new Pool({ ...this.connection, max: SHARED, idleTimeoutMillis: TIMING.idleMs, allowExitOnIdle: true });
-        this.pool.on('error', (error) => health.bad(error)); // of a connection that was idle
+        // Of a connection that was idle. `pg` attaches the connection with its password, and somebody will log it.
+        this.pool.on('error', (error) => {
+            delete (error as { client?: unknown }).client;
+            health.bad(error);
+        });
         this.pool.on('connect', (client) => {
             // While somebody holds it, the pool does not listen, and an error that nobody listens for ends the process.
             client.on('error', () => undefined);
@@ -174,10 +178,13 @@ function forBullMQ(pool: Pool, health: Health): Pool {
     };
     // Each of its objects would listen for errors, and go on after it was closed. The link does that for all of them.
     const on = () => undefined;
-    const own: Record<string | symbol, unknown> = { query, on };
+    const own = new Map<string | symbol, unknown>([
+        ['query', query],
+        ['on', on],
+    ]);
     return new Proxy(pool, {
         get(target, key) {
-            const value = own[key] ?? Reflect.get(target, key);
+            const value = own.get(key) ?? Reflect.get(target, key);
             return typeof value === 'function' ? value.bind(target) : value;
         },
     });

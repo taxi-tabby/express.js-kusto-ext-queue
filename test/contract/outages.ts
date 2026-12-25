@@ -1,5 +1,5 @@
 import { inspect } from 'util';
-import { BrokerError, defineTask, queue } from '../../src';
+import { BrokerError, defineTask, group, queue } from '../../src';
 import type { QueueExtension } from '../../src';
 import { TIMING } from '../../src/timing';
 import { breakable, impatiently, recorder } from '../support/breakable';
@@ -47,6 +47,32 @@ export function outages(broker: TestBroker): void {
         expect(ran).toEqual(['long', 'next']); // 'refused' has not come in later
         expect(log.at('Error')).toEqual([expect.stringMatching(`${new URL(line.url).host}.* cannot be reached or does not work, trying again: .+`)]);
         expect(log.at('Info').filter((message) => /works again/.test(message))).toHaveLength(1);
+    });
+
+    test('a group can be found while the broker of another queue() is away', async () => {
+        const { work } = recorder();
+        start([work]);
+        const all = await group([work.s('it')]).delay();
+        await expect(all.get(patience)).resolves.toEqual(['did it']);
+        await line.proxy.down();
+        open([recorder().work], { broker: line.url });
+        const asked = Date.now();
+        await expect(group.asyncResult(all.id).status()).resolves.toMatchObject({ state: 'success' });
+        expect(Date.now() - asked).toBeLessThan(1000);
+        // It could be in the other one.
+        await expect(impatiently(() => group.asyncResult(`${all.id}0`).status())).rejects.toThrow(/ is not available: .+ cannot be reached/);
+        await line.proxy.up();
+    });
+
+    test('a worker that BullMQ refuses to make is made later', async () => {
+        const { stalledCheckMs } = TIMING;
+        TIMING.stalledCheckMs = 0;
+        const { work } = recorder();
+        const { log } = start([work]);
+        await until(() => log.at('Error').length > 0);
+        expect(log.at('Error')).toEqual([expect.stringMatching(/ trying again: stalledInterval must be greater than 0$/)]);
+        TIMING.stalledCheckMs = stalledCheckMs;
+        await expect((await work.delay('it')).get(patience)).resolves.toBe('did it');
     });
 
     test('a task that reports its progress goes on while the broker is away', async () => {

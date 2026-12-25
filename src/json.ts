@@ -7,15 +7,15 @@ const MAX_DEPTH = 1000;
 /** What no broker, or only one of them, can store: NUL characters and unpaired surrogates. */
 const UNSTORABLE = /\0|\p{Surrogate}/u;
 
-const HINTS: Record<string, string> = {
-    Date: 'an ISO string or a number',
-    bigint: 'a string',
-    Map: 'an object',
-    Set: 'a list',
-    Buffer: 'a base64 string, or the path of a file',
-    Uint8Array: 'a base64 string, or the path of a file',
-    undefined: 'null',
-};
+const HINTS = new Map([
+    ['Date', 'an ISO string or a number'],
+    ['bigint', 'a string'],
+    ['Map', 'an object'],
+    ['Set', 'a list'],
+    ['Buffer', 'a base64 string, or the path of a file'],
+    ['Uint8Array', 'a base64 string, or the path of a file'],
+    ['undefined', 'null'],
+]);
 
 /** Where the problem is, seen from the value that was looked at, and what it is. */
 interface Problem {
@@ -84,7 +84,7 @@ function lookAtObject(value: object, parents: object[]): Problem | null {
 }
 
 function lost(what: string, kind = what, otherwise?: string): Problem {
-    const hint = HINTS[kind] ?? otherwise;
+    const hint = HINTS.get(kind) ?? otherwise;
     return { path: '', text: `is ${what}, which JSON cannot hold${hint ? `; use ${hint}` : ''}` };
 }
 

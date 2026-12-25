@@ -10,7 +10,7 @@ const patience = { timeout: '10s' } as const;
 
 /** The same for tasks that wait for each other. */
 export function canvas(broker: TestBroker): void {
-    const { open, start } = workbench(broker);
+    const { open, start, namespace } = workbench(broker);
     afterEach(() => void (TIMING.sweepMs = sweepMs));
     const named = (name: string, run: TaskOptions<any, any>['run'], options: Partial<TaskOptions<any, any>> = {}) =>
         defineTask<any, any>({ name, run, ...options });
@@ -105,6 +105,21 @@ export function canvas(broker: TestBroker): void {
             await expect(again.status()).resolves.toMatchObject({
                 state: 'success', progress: { done: 3, failed: 0, total: 3 }, result: ['page 0', 'page 1', 'page 2'], error: null,
             }); // prettier-ignore
+        });
+
+        test('can be found by its id, whichever queue() of the process it is in', async () => {
+            const [first, second] = ['first', 'second'].map((name) => named(name, (n: number) => `${name} ${n}`));
+            start([first]);
+            start([second], { namespace: `${namespace()}-other` });
+            for (const [task, result] of [[first, 'first 1'], [second, 'second 1']] as const) {
+                const { id } = await group([task.s(1)]).delay();
+                const found = group.asyncResult(id);
+                await expect(found.get(patience)).resolves.toEqual([result]);
+                await expect(found.revoke()).resolves.toBe(false);
+                await expect(group.asyncResult(id).forget()).resolves.toBe(true);
+                await expect(found.status()).resolves.toBeNull();
+                await expect(group.asyncResult(id).status()).resolves.toBeNull();
+            }
         });
 
         test('waits for all of them, and then says how many failed and why', async () => {

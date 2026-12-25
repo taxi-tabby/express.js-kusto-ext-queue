@@ -80,7 +80,10 @@ export function group<S extends Signature<any>[] | []>(steps: S): Signature<Resu
 }
 
 /** Find a group by its id again, e.g. in another request. */
-group.asyncResult = <R = unknown>(id: string): TaskResult<R[]> => new Result<R[]>(App.current, GROUP, id);
+group.asyncResult = <R = unknown>(id: string): TaskResult<R[]> => {
+    let app: App | undefined;
+    return new Result<R[]>(async () => (app ??= await App.having(id)), GROUP, id);
+};
 
 /** Steps that run side by side, and then a last one that finds the list of their results in `ctx.previous`. It fails as soon as one of them has failed. */
 export function chord<R>(steps: Signature[], last: Signature<R>): Signature<R> {
@@ -112,7 +115,7 @@ function tasksOf(step: Step): QueueTask[] {
 
 function appOf(step: Step): App {
     const [first, ...others] = tasksOf(step);
-    if (!first) return App.current(); // an empty group
+    if (!first) return App.latest(); // an empty group
     const app = first.boundApp();
     const stranger = others.find((task) => task.boundApp() !== app);
     if (!stranger) return app;

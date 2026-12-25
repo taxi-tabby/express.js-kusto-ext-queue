@@ -5,11 +5,13 @@ import { MemoryBroker } from './brokers/memory';
 import { resolveEnvironment } from './definition';
 import type { Settings } from './definition';
 import { idProblem } from './defineTask';
+import { readDuration } from './duration';
 import { Log } from './log';
 import { Result } from './result';
 import { GROUP } from './runner';
 import { Shift } from './shift';
-import type { QueueCounts, QueueOptions, TaskStatus } from './types';
+import { toError } from './thrown';
+import type { Duration, QueueCounts, QueueOptions, TaskStatus } from './types';
 
 /** The grace of `Core.drain()`, read by the same rule: a typo must not mean "no grace at all". */
 function defaultGraceMs(): number {
@@ -20,7 +22,8 @@ function defaultGraceMs(): number {
 
 /** What `queue()` has made of its options: connects the tasks, the broker and the runner. */
 export class App {
-    private static latest: App | undefined;
+    /** Every `queue()` of this process, the latest first. */
+    private static readonly all: App[] = [];
     readonly log = new Log();
     private opened: { broker: Broker; workOn: string[] } | undefined;
     private shift: Shift | undefined;
@@ -32,13 +35,27 @@ export class App {
         private readonly options: QueueOptions,
         private readonly settings: Settings,
     ) {
-        App.latest = this;
+        App.all.unshift(this);
     }
 
-    /** For what does not name a task: the id of a group, or an empty one. */
-    static current(): App {
-        if (App.latest) return App.latest;
+    /** For an empty group, which names no task. */
+    static latest(): App {
+        if (App.all.length > 0) return App.all[0];
         throw new Error('[queue] there is no queue({ tasks: […] }) yet: call it in src/app/extensions/queue.ts');
+    }
+
+    /** Which one has a group? Its id does not say that, so all of them are asked at once, because the broker of one can be away. */
+    static async having(group: string): Promise<App> {
+        if (App.all.length < 2) return App.latest();
+        const failures: unknown[] = [];
+        const asked = App.all.map(async (app) => {
+            const found = await app.find(GROUP, group).catch((error) => void failures.push(error));
+            return found ? app : Promise.reject(new Error());
+        });
+        return Promise.any(asked).catch(() => {
+            if (failures.length > 0) throw failures[0];
+            return App.latest();
+        });
     }
 
     /** Throws if the broker or the worker is not valid. Until then nothing depends on where it runs. */
@@ -100,7 +117,10 @@ export class App {
         if (!shift) return;
         this.shift = undefined;
         this.ending.add(shift);
-        void shift.halt().then(() => this.ending.delete(shift));
+        shift
+            .halt()
+            .catch((error) => this.log.write('Error', 'could not stop working', toError(error)))
+            .finally(() => this.ending.delete(shift));
         if (this.open().workOn.length === 0) return;
         const { length } = shift.running;
         const running = shift.running.slice(0, 10).join(', ') + (length > 10 ? ` and ${length - 10} more` : '');
@@ -108,11 +128,23 @@ export class App {
     }
 
     /** Every call until the next `start()` gets the same answer, but a later one can shorten the time. */
-    stop(graceMs?: number): Promise<boolean> {
+    stop(grace?: Duration): Promise<boolean> {
         this.halt();
-        const valid = typeof graceMs === 'number' && graceMs >= 0;
-        const ended = this.end(valid ? graceMs : defaultGraceMs());
+        const ended = this.end(this.readGrace(grace));
         return (this.stopping ??= ended.finally(() => this.opened?.broker.stopped()));
+    }
+
+    /** Never throws, because then nothing would stop. */
+    private readGrace(grace: Duration | undefined): number {
+        if (typeof grace === 'number' && grace >= 0) return grace;
+        const usual = defaultGraceMs();
+        if (grace === undefined) return usual;
+        try {
+            return readDuration('its grace', grace, '5s', 0);
+        } catch (error) {
+            this.log.write('Warn', `stop() waits for ${usual}ms: ${(error as Error).message}`);
+            return usual;
+        }
     }
 
     private async end(graceMs: number): Promise<boolean> {

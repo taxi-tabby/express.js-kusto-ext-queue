@@ -9,16 +9,16 @@ import { pause, within } from './wait';
 export class Result<R> implements TaskResult<R> {
     readonly id: string;
     readonly #name: string;
-    readonly #app: () => App;
+    readonly #app: () => App | Promise<App>;
 
-    constructor(app: () => App, name: string, id: string) {
+    constructor(app: () => App | Promise<App>, name: string, id: string) {
         this.id = id;
         this.#name = name;
         this.#app = app;
     }
 
     async status(): Promise<TaskStatus<R> | null> {
-        return this.#app().find<R>(this.#name, this.id);
+        return (await this.#app()).find<R>(this.#name, this.id);
     }
 
     async get(options: { timeout: Duration }): Promise<R> {
@@ -45,10 +45,10 @@ export class Result<R> implements TaskResult<R> {
     }
 
     async revoke(): Promise<boolean> {
-        return this.#app().remove(this.#name, this.id, 'waiting');
+        return (await this.#app()).remove(this.#name, this.id, 'waiting');
     }
 
     async forget(): Promise<boolean> {
-        return this.#app().remove(this.#name, this.id, 'ended');
+        return (await this.#app()).remove(this.#name, this.id, 'ended');
     }
 }

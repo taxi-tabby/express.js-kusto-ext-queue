@@ -42,6 +42,7 @@ test.each<[string, unknown, RegExp]>([
     ['a Map', { m: new Map() }, /^data\.m is a Map\b/],
     ['a Buffer', { file: Buffer.from('x') }, /^data\.file is a Buffer\b.*base64/],
     ['a class instance', { user: new User() }, /^data\.user is a User\b.*plain object/],
+    ['a class with the name of a method', new (class toString {})(), /^data is a toString, which JSON cannot hold; use a plain object$/],
     ['a function', { done: () => 1 }, /^data\.done is a function\b/],
     ['a symbol', [Symbol('x')], /^data\[0\] is a symbol\b/],
     ['NaN', { n: NaN }, /^data\.n is NaN\b/],

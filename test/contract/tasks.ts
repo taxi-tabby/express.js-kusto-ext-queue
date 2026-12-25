@@ -143,13 +143,15 @@ export function tasks(broker: TestBroker): void {
             const { extension } = open([work]);
             const before = Date.now();
             const { id } = await work.delay();
+            const after = Date.now();
             const result = work.asyncResult(id);
             const waiting = (await result.status())!;
             expect(waiting).toEqual({
                 state: 'pending', attempts: 0, progress: 0, result: null, error: null,
                 enqueuedAt: expect.any(Date), startedAt: null, finishedAt: null,
             }); // prettier-ignore
-            expect(Math.abs(waiting.enqueuedAt.getTime() - before)).toBeLessThan(1000);
+            expect(waiting.enqueuedAt.getTime()).toBeGreaterThanOrEqual(before);
+            expect(waiting.enqueuedAt.getTime()).toBeLessThanOrEqual(after);
 
             extension.start();
             await started.opened;

@@ -1,7 +1,8 @@
 import * as http from 'http';
 import type { AddressInfo } from 'net';
 import { defineTask, queue } from '../src';
-import type { QueueExtension, TaskOptions } from '../src';
+import type { Duration, QueueExtension, TaskOptions } from '../src';
+import { MemoryBroker } from '../src/brokers/memory';
 import { gate, until } from './support/brokers';
 import { recordingLog } from './support/log';
 
@@ -185,7 +186,7 @@ describe('the grace of stop()', () => {
     });
 
     /** How long it takes until the signal of a running task is aborted, or `undefined` if that does not happen in this time. */
-    async function graceOf(argument?: number, waitMs = 500): Promise<number | undefined> {
+    async function graceOf(argument?: Duration, waitMs = 500): Promise<number | undefined> {
         let abortedAt: number | undefined;
         const { extension, task } = await boot('express', (_data, { signal }) =>
             new Promise((resolve) => signal.addEventListener('abort', () => resolve((abortedAt = Date.now())))),
@@ -201,9 +202,9 @@ describe('the grace of stop()', () => {
 
     test('is that of Core.drain(), unless it is given', async () => {
         process.env.SHUTDOWN_DRAIN_MS = '500';
-        const [fromEnvironment, given] = await Promise.all([graceOf(undefined, 1500), graceOf(0, 1500)]);
+        const [fromEnvironment, ...given] = await Promise.all([undefined, 0, 100, '100ms' as const].map((grace) => graceOf(grace, 1500)));
         expect(fromEnvironment).toBeGreaterThanOrEqual(490);
-        expect(given).toBeLessThan(400);
+        for (const grace of given) expect(grace).toBeLessThan(400);
     });
 
     test.each(['', 'abc', '-1', '1.5', '99999999999'])('SHUTDOWN_DRAIN_MS=%j does not mean "none at all"', async (value) => {
@@ -215,6 +216,26 @@ describe('the grace of stop()', () => {
         delete process.env.SHUTDOWN_DRAIN_MS;
         await expect(graceOf(value)).resolves.toBeUndefined();
     });
+
+    test('is the usual one if it makes no sense, and the log says so', async () => {
+        process.env.SHUTDOWN_DRAIN_MS = '1234';
+        const { extension, log } = await boot();
+        extension.start();
+        await expect(extension.stop('5 seconds' as any)).resolves.toBe(true);
+        expect(log.at('Warn')).toEqual([`[queue] stop() waits for 1234ms: its grace must be a duration such as '5s', or milliseconds, got '5 seconds'`]);
+    });
+});
+
+test('a worker that does not stop as it should does not take the process with it', async () => {
+    const close = () => Promise.reject(new Error('the worker is stuck'));
+    const work = jest.spyOn(MemoryBroker.prototype, 'work').mockReturnValue({ halt: () => undefined, idle: async () => undefined, close });
+    const { listen, log } = await boot();
+    const server = await listen();
+    await new Promise((resolve) => server.close(resolve));
+    await until(() => log.at('Error').length > 0, 1000);
+    expect(log.lines.at(-1)).toMatchObject({ level: 'Error', message: '[queue] could not stop working', meta: { error: { message: 'the worker is stuck' } } });
+    work.mockRestore();
+    extensions.clear();
 });
 
 test('stop() says how many tasks a memory broker takes with it', async () => {

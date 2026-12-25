@@ -95,9 +95,10 @@ export class BullWorking implements Working {
         while (!this.halted) {
             await Promise.race([this.connected(), this.halting]);
             if (this.halted) return;
-            const worker = this.createWorker(queue);
-            this.workers.add(worker);
+            let worker: Worker | undefined;
             try {
+                worker = this.createWorker(queue);
+                this.workers.add(worker);
                 await Promise.race([worker.waitUntilReady(), this.halting]);
                 if (this.halted) return;
                 await worker.run(); // until `halt()`
@@ -105,8 +106,10 @@ export class BullWorking implements Working {
                 health.bad(toError(error));
             }
             if (this.halted) return;
-            this.workers.delete(worker);
-            worker.close(true).catch(() => undefined);
+            if (worker) {
+                this.workers.delete(worker);
+                worker.close(true).catch(() => undefined);
+            }
             await pause(TIMING.recordAgainMs);
         }
     }

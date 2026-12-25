@@ -74,17 +74,40 @@ on('postgres', (broker) => {
         await expect(all.status()).resolves.toMatchObject({ state: 'pending', progress: { done: 0, failed: 0, total: 3 } });
     });
 
+    /** What the broker opens for itself, and how to break its connections. */
+    function linkOf(name: string) {
+        const url = new URL(broker.url);
+        url.searchParams.set('application_name', name);
+        const health = new Health('PostgreSQL', new Log());
+        const link = new PostgresLink({ kind: 'postgres', url: url.href, label: 'PostgreSQL' }, health);
+        const cut = () => asOwner((client) => client.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1', [name]));
+        return { link, health, cut };
+    }
+
     // BullMQ takes some out of the pool as well, when a worker is made.
     test('a connection that breaks while somebody holds it does not take the process with it', async () => {
-        const url = new URL(broker.url);
-        url.searchParams.set('application_name', 'holder');
-        const link = new PostgresLink({ kind: 'postgres', url: url.href, label: 'PostgreSQL' }, new Health('PostgreSQL', new Log()));
+        const { link, cut } = linkOf('holder');
         const holding = link.exclusively('something', async () => {
-            await asOwner((client) => client.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'holder'`));
+            await cut();
             await sleep(200);
         });
         await expect(holding).rejects.toThrow();
         await expect(link.exclusively('something', async () => 'done')).resolves.toBe('done');
+    });
+
+    test('a connection that breaks while nobody uses it leaves an error without its password', async () => {
+        const { link, health, cut } = linkOf('idle');
+        await expect(link.usable()).resolves.toBe(true);
+        await cut();
+        const problem = await until(() => health.problem);
+        expect(problem.message).toMatch(/terminat/);
+        expect(problem).not.toHaveProperty('client');
+    });
+
+    test('what BullMQ gets is a pool in every respect', () => {
+        const { connection } = linkOf('pool').link.adding;
+        expect(connection.constructor.name).toMatch(/Pool$/);
+        expect(connection.toString()).toBe('[object Object]');
     });
 
     async function dropUser(client: Client): Promise<void> {
