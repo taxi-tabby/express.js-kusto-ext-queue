@@ -17,9 +17,10 @@ jobs:
             fail-fast: false
             matrix:
                 # Each version of Node.js with other servers, so that old and new ones all get their turn.
+                # The first one has the lowest versions of the drivers that the package allows.
                 include:
-                    - { node: 20, redis: 'redis:6.2', postgres: 14 }
-                    - { node: 22, redis: 'redis:7', postgres: 16 }
+                    - { node: 20, redis: 'redis:6.2', postgres: 14, drivers: 'ioredis@5.4.2 pg@8.13.0' }
+                    - { node: 22, redis: 'redis:7', postgres: 16, drivers: 'ioredis@5' }
                     - { node: 24, redis: 'redis:8', postgres: 18 }
                     - { node: 26, redis: 'valkey/valkey:8', postgres: 17 }
         services:
@@ -59,6 +60,8 @@ jobs:
             - run: docker run -d -p 6380:6379 ${{ matrix.redis }} --dir /sys --save 3600 1000000 --stop-writes-on-bgsave-error no
             - run: npm ci
             - run: npm run typecheck
+            - if: matrix.drivers
+              run: npm install --no-save ${{ matrix.drivers }}
             - run: npm test
             - run: npm run build
             # The tests run the TypeScript sources. This loads the built package.
