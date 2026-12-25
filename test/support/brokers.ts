@@ -48,7 +48,7 @@ export function workbench(broker: TestBroker) {
         one.extension.start();
         return one;
     };
-    return { open, start };
+    return { open, start, namespace: () => namespace };
 }
 
 export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));

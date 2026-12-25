@@ -1,0 +1,99 @@
+import { Client } from 'pg';
+import type { Pool } from 'pg';
+import { defineTask, group, queue } from '../../src';
+import { TIMING } from '../../src/timing';
+import { on, until, workbench } from '../support/brokers';
+import { init } from '../support/log';
+
+/** What only concerns PostgreSQL. */
+on('postgres', (broker) => {
+    const { open, start } = workbench(broker);
+    const { silenceMs } = TIMING;
+    afterEach(() => void (TIMING.silenceMs = silenceMs));
+
+    /** As the owner of the database. */
+    async function asOwner<T>(work: (client: Client) => Promise<T>): Promise<T> {
+        const client = new Client(broker.url);
+        await client.connect();
+        try {
+            return await work(client);
+        } finally {
+            await client.end();
+        }
+    }
+    const as = (user: string, database?: string): string => {
+        const url = new URL(broker.url);
+        Object.assign(url, { username: user, password: 'secret' });
+        if (database) url.pathname = `/${database}`;
+        return url.href;
+    };
+
+    test('starting and stopping again and again leaves nothing behind', async () => {
+        const work = defineTask({ name: 'work', run: (n: number) => n });
+        const { extension } = start([work]);
+        const [queue] = await extension.queues();
+        const { pool } = (queue as any).backend.connection as { pool: Pool };
+        const listeners = pool.listenerCount('error');
+        for (let n = 0; n < 4; n++) {
+            await expect((await work.delay(n)).get({ timeout: '10s' })).resolves.toBe(n);
+            await extension.stop();
+            extension.start();
+        }
+        await extension.stop();
+        expect(pool.listenerCount('error')).toBe(listeners);
+        expect(pool.options.max).toBe(4);
+        await until(() => pool.totalCount === 0); // idle connections are closed
+    });
+
+    test('a big group may take longer than an answer usually does', async () => {
+        const work = defineTask({ name: 'work', run: (n: number) => n });
+        const { extension } = start([work]);
+        await extension.queues();
+        TIMING.silenceMs = 20;
+        const result = await group(Array.from({ length: 1500 }, (_, n) => work.s(n))).delay();
+        TIMING.silenceMs = silenceMs;
+        await expect(result.status()).resolves.toMatchObject({ state: 'pending' });
+    });
+
+    async function dropUser(client: Client): Promise<void> {
+        await client.query(`DROP OWNED BY kusto_user`).catch(() => undefined); // there is none
+        await client.query(`DROP ROLE IF EXISTS kusto_user`);
+    }
+    afterAll(() => asOwner(dropUser));
+
+    test('a user who may not create the tables can use those that are there', async () => {
+        const work = defineTask({ name: 'work', run: (text: string) => `did ${text}` });
+        await open([work]).extension.queues();
+        await asOwner(async (client) => {
+            await dropUser(client);
+            await client.query(`CREATE ROLE kusto_user LOGIN PASSWORD 'secret'`);
+            await client.query(`GRANT USAGE ON SCHEMA bullmq TO kusto_user`);
+            await client.query(`GRANT ALL ON ALL TABLES IN SCHEMA bullmq TO kusto_user`);
+            await client.query(`GRANT ALL ON ALL SEQUENCES IN SCHEMA bullmq TO kusto_user`);
+        });
+        const { log } = start([work], { broker: as('kusto_user') });
+        await expect((await work.delay('it')).get({ timeout: '10s' })).resolves.toBe('did it');
+        expect(log.at('Error')).toEqual([]);
+    });
+
+    test('without tables, and without the right to create them, it says so', async () => {
+        await asOwner(async (client) => {
+            await client.query(`DROP DATABASE IF EXISTS kusto_empty`);
+            await client.query(`CREATE DATABASE kusto_empty`);
+            await client.query(`DROP ROLE IF EXISTS kusto_guest`);
+            await client.query(`CREATE ROLE kusto_guest LOGIN PASSWORD 'secret'`);
+        });
+        const work = defineTask({ name: 'work', run: () => null });
+        const extension = queue({ tasks: [work], broker: as('kusto_guest', 'kusto_empty') });
+        const log = init(extension);
+        extension.start();
+        await until(() => log.at('Error').length > 0);
+        expect(log.at('Error')).toEqual([expect.stringMatching(/trying again: there is no schema "bullmq" yet, and this user is not allowed to create it/)]);
+        await extension.stop(0);
+        // It goes on trying, so it finds what somebody creates later.
+        await asOwner(async (client) => {
+            await client.query(`DROP DATABASE kusto_empty WITH (FORCE)`);
+            await client.query(`DROP ROLE kusto_guest`);
+        });
+    });
+});
