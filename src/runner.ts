@@ -232,7 +232,7 @@ class Attempt {
         const result = value === undefined ? null : value;
         const problem = jsonProblem(result, 'result');
         if (problem) return this.fail(new NoRetry(`the work is done, but ${problem}`));
-        this.say('Info', `done in ${this.elapsed()}ms`);
+        this.say('Debug', `done in ${this.elapsed()}ms`);
         return { kind: 'success', result };
     }
 
@@ -287,7 +287,7 @@ class Attempt {
         return Math.round(performance.now() - this.startedAt);
     }
 
-    private say(level: 'Debug' | 'Info' | 'Warn' | 'Error', message: string, error?: Error): void {
+    private say(level: 'Debug' | 'Warn' | 'Error', message: string, error?: Error): void {
         this.log.write(level, `${this.title}: ${message}`, error);
     }
 }

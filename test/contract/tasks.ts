@@ -2,6 +2,7 @@ import { defineTask, ResultError } from '../../src';
 import type { TaskContext, TaskOptions } from '../../src';
 import { gate, sleep, until, workbench } from '../support/brokers';
 import type { TestBroker } from '../support/brokers';
+import { init } from '../support/log';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const patience = { timeout: '10s' } as const;
@@ -228,5 +229,20 @@ export function tasks(broker: TestBroker): void {
             await expect(result.get(patience)).resolves.toBe('done');
             await expect(result.get(undefined as any)).rejects.toThrow(/get\(\) needs a timeout/);
         });
+    });
+
+    test('a logger that throws disturbs neither the tasks nor the end', async () => {
+        const silent = (['info', 'warn', 'error'] as const).map((name) => jest.spyOn(console, name).mockImplementation());
+        const broken = () => {
+            throw new Error('no space left on device');
+        };
+        const work = named('work', (reason: string) => (reason ? Promise.reject(new Error(reason)) : 'done'));
+        const { extension } = open([work]);
+        init(extension, { Debug: broken, Info: broken, Warn: broken, Error: broken } as any);
+        extension.start();
+        await expect((await work.delay('')).get(patience)).resolves.toBe('done');
+        await expect((await work.delay('no')).get(patience)).rejects.toThrow(/ failed: no$/);
+        await expect(extension.stop()).resolves.toBe(true);
+        for (const spy of silent) spy.mockRestore();
     });
 }

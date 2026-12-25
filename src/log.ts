@@ -5,7 +5,7 @@ type Level = 'Debug' | 'Info' | 'Warn' | 'Error';
 
 /** Used until the framework hands over its logger, e.g. in a script. */
 const CONSOLE: KustoLog = {
-    Debug: (message, ...meta) => console.debug(message, ...meta),
+    Debug: () => undefined,
     Info: (message, ...meta) => console.info(message, ...meta),
     Warn: (message, ...meta) => console.warn(message, ...meta),
     Error: (message, ...meta) => console.error(message, ...meta),
@@ -17,9 +17,15 @@ export class Log {
 
     write(level: Level, message: string, error?: Error): void {
         const text = `[queue] ${message}`;
-        if (!error) return this.target[level]?.(text);
-        const causes = causesOf(error);
-        this.target[level]?.(text, causes.length > 0 ? { error, causes } : { error });
+        const causes = error ? causesOf(error) : [];
+        const meta = error ? [causes.length > 0 ? { error, causes } : { error }] : [];
+        for (const target of [this.target, CONSOLE]) {
+            try {
+                return void target[level]?.(text, ...meta);
+            } catch {
+                // No task may fail because of its line in the log.
+            }
+        }
     }
 
     /** Writes at most one message per `id` in `everyMs`, for what goes on until somebody repairs it. Returns whether it did. */

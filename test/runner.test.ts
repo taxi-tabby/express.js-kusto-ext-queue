@@ -72,7 +72,10 @@ describe('one attempt', () => {
         expect(data).toEqual({ to: 'secret@example.com' });
         expect(context).toMatchObject({ id: 'id-1', attempt: 3, previous: undefined });
         expect(context.signal.aborted).toBe(false);
-        expect(lines.at('Info')).toEqual([expect.stringMatching(/^\[queue\] mail\.send \(id-1\): done in \d+ms$/)]);
+        const about = (what: string) => expect.stringMatching(new RegExp(`^\\[queue\\] mail\\.send \\(id-1\\): ${what}$`));
+        // Not at Info, because there can be thousands in a minute.
+        expect(lines.at('Debug')).toEqual([about('started, attempt 3'), about('done in \\d+ms')]);
+        expect(lines.lines).toHaveLength(2);
     });
 
     test('a task without data gets undefined, and one without a result is stored as null', async () => {
