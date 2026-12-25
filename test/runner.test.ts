@@ -33,7 +33,7 @@ function jobOf(job: Partial<ActiveJob> = {}): ActiveJob {
         name: 'mail.send',
         data: { to: 'secret@example.com' },
         attempt: 1,
-        putOff: 0,
+        unknown: async () => ({ forMs: 0, times: 0 }),
         interrupted: async () => false,
         results: async (): Promise<StepResults> => ({ values: {}, failures: {} }),
         saveProgress: async () => undefined,
@@ -333,22 +333,29 @@ describe('when the server stops', () => {
     });
 });
 
-test('a task that this version does not know is put off for up to a day', async () => {
+test('a task that this version does not know is put off for a day', async () => {
     const { lines, run } = setup();
     const waits: number[] = [];
-    for (let putOff = 0; ; putOff++) {
-        const verdict = await run({ name: 'mail.sendAll', putOff });
+    let forMs = 0;
+    while (waits.length < 1000) {
+        const verdict = await run({ name: 'mail.sendAll', unknown: async () => ({ forMs, times: waits.length }) });
         if (verdict.kind !== 'later') {
             expect(verdict).toEqual(failure(expect.stringMatching(/there is no task "mail\.sendAll"/)));
             break;
         }
         waits.push(verdict.delayMs);
+        forMs += verdict.delayMs;
     }
-    expect(waits.slice(0, 8)).toEqual([10, 20, 40, 80, 160, 320, 600, 600].map((seconds) => seconds * 1000));
-    const total = waits.reduce((sum, wait) => sum + wait, 0);
-    expect(total).toBeGreaterThanOrEqual(24 * HOUR);
-    expect(total).toBeLessThan(25 * HOUR);
+    expect(waits.slice(0, 9)).toEqual([10, 10, 20, 40, 80, 160, 320, 600, 600].map((seconds) => seconds * 1000));
+    expect(forMs).toBeGreaterThanOrEqual(24 * HOUR);
+    expect(forMs).toBeLessThan(24 * HOUR + 10 * MINUTE);
     expect(lines.at('Warn')).toEqual([expect.stringMatching(/there is no task "mail\.sendAll" in this version/)]);
+});
+
+test('the time in which no process has looked at a task that it does not know hardly counts', async () => {
+    const { run } = setup();
+    const afterTheWeekend = { forMs: 3 * 24 * HOUR, times: 2 };
+    await expect(run({ name: 'mail.sendAll', unknown: async () => afterTheWeekend })).resolves.toEqual({ kind: 'later', delayMs: 10 * MINUTE });
 });
 
 describe('progress', () => {

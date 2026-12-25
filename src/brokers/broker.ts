@@ -26,8 +26,6 @@ export interface NewJob extends JobRef {
 export interface Broker {
     /** For the log. */
     readonly label: string;
-    /** Connect and keep the connection. Problems are logged, and it goes on trying. */
-    connect(): void;
     /** All of it or nothing. Does nothing if there is such a task already, unless its record has expired. */
     add(job: NewJob): Promise<void>;
     /** `null` also for a record that has expired but has not been removed yet. */
@@ -37,7 +35,7 @@ export interface Broker {
     counts(queue: string): Promise<QueueCounts>;
     /** For a dashboard. */
     queues(): Promise<Queue[]>;
-    /** Hand out tasks until `halt()`. */
+    /** Connect, and hand out tasks until `halt()`. Problems are logged, and it goes on trying. */
     work(queues: string[], run: (job: ActiveJob) => Promise<Verdict>): Working;
     /** `stop()` is done, so the process may end. */
     stopped(): void;

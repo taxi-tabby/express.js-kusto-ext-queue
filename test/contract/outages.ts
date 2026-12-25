@@ -11,7 +11,7 @@ const patience = { timeout: '15s' } as const;
 
 /** What happens while the broker is away. */
 export function outages(broker: TestBroker): void {
-    const { start, line } = breakable(broker);
+    const { open, start, line } = breakable(broker);
 
     test('nobody waits longer than 5 seconds, and what ends is recorded when the broker is back', async () => {
         const finish = gate();
@@ -88,6 +88,54 @@ export function outages(broker: TestBroker): void {
         await sleep(300);
         expect(ran).toEqual(['in time']);
         expect(log.at('Info')).toContainEqual(expect.stringMatching(/connected to /));
+    });
+
+    test('the longer a broker is not there at the start, the rarer it is tried, unless somebody waits for it', async () => {
+        TIMING.recordAgainMs = 400;
+        line.proxy.refuse(true);
+        const { work } = recorder();
+        start([work], { broker: line.url });
+        await sleep(3200);
+        expect(line.proxy.attempts).toBeGreaterThanOrEqual(3);
+        expect(line.proxy.attempts).toBeLessThanOrEqual(4); // after 0, 0.4, 1.2 and 2.8 seconds, and the next one after 6
+        line.proxy.refuse(false);
+        const asked = Date.now();
+        await work.delay('it');
+        expect(Date.now() - asked).toBeLessThan(2000);
+    });
+
+    test.each([
+        ['has never been there', false],
+        ['has been there', true],
+    ])('after stop() nobody tries to reach a broker that %s, until a task is added', async (_what, wasThere) => {
+        line.proxy.refuse(!wasThere);
+        const { work } = recorder();
+        const { extension } = start([work], { broker: line.url });
+        if (wasThere) await (await work.delay('first')).get(patience);
+        const before = line.proxy.attempts;
+        line.proxy.refuse(true);
+        await until(() => line.proxy.attempts > before);
+        await extension.stop(0);
+        await sleep(1200); // one can be under way
+        const { attempts } = line.proxy;
+        await sleep(2500);
+        expect(line.proxy.attempts).toBe(attempts);
+        line.proxy.refuse(false);
+        await expect(work.delay('next')).resolves.toMatchObject({ id: expect.any(String) });
+    });
+
+    test('a process that only adds tries to reach its broker only while somebody waits for it', async () => {
+        line.proxy.refuse(true);
+        const { work } = recorder();
+        open([work], { broker: line.url });
+        await expect(impatiently(() => work.delay('refused'))).rejects.toMatchObject({ name: 'BrokerError', maybeAdded: false });
+        await sleep(1200); // one can be under way
+        const { attempts } = line.proxy;
+        expect(attempts).toBeGreaterThan(0);
+        await sleep(2500);
+        expect(line.proxy.attempts).toBe(attempts);
+        line.proxy.refuse(false);
+        await expect(work.delay('next')).resolves.toMatchObject({ id: expect.any(String) });
     });
 
     test('a server that listens again in the meantime works when the broker is back', async () => {

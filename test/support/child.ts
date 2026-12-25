@@ -1,9 +1,11 @@
+import { writeSync } from 'fs';
 import { defineTask, queue } from '../../src';
 import { TIMING } from '../../src/timing';
 
 /*
  * A process of its own, which the test kills or waits for. What it is to do comes in the arguments.
  * `run`: works on tasks that never end. `die`: they take the process with them. `add`: only adds one.
+ * `look`: adds one and looks at the queue of BullMQ. `stop`: works on one, stops, and tells how long it takes to end.
  * `serve`: has a server that is closed after it has worked on one.
  */
 const [scenario, broker, namespace] = process.argv.slice(2);
@@ -25,6 +27,20 @@ const extension = queue({ tasks: [work, pay], broker, namespace });
 
 async function main(): Promise<void> {
     if (scenario === 'add') return tell(`added ${(await work.delay('it')).id}`);
+    if (scenario === 'look') {
+        await work.delay('it');
+        const [bull] = await extension.queues();
+        for (let n = 0; n < 3; n++) tell(`waiting: ${await bull.getWaitingCount()}`);
+        return;
+    }
+    if (scenario === 'stop') {
+        extension.start();
+        await (await work.delay('it')).get({ timeout: '10s' });
+        await extension.stop();
+        const stopped = performance.now();
+        process.on('exit', () => writeSync(1, `ended ${Math.round(performance.now() - stopped)}ms after stop()\n`));
+        return;
+    }
     if (scenario !== 'serve') return extension.start();
 
     const app = require('express')();

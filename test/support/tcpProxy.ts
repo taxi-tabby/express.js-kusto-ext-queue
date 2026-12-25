@@ -10,7 +10,11 @@ export class TcpProxy {
     private server: Server | undefined;
     private readonly pairs = new Set<Socket[]>();
     private holding = false;
+    private refusing = false;
+    /** How many there have been in all. */
+    attempts = 0;
     private trap: { text: string; moment: Moment; sprung: () => void } | undefined;
+    private stop: { text: string; reached: (goOn: () => void) => void } | undefined;
 
     private constructor(private readonly target: { host: string; port: number }) {}
 
@@ -32,7 +36,11 @@ export class TcpProxy {
     /** Accepts connections, on the same port each time. */
     async up(): Promise<void> {
         if (this.server) return;
-        const server = createServer((client) => this.join(client, connect(this.target)));
+        const server = createServer((client) => {
+            this.attempts++;
+            if (this.refusing) client.on('error', () => undefined).destroy();
+            else this.join(client, connect(this.target));
+        });
         await new Promise<void>((resolve, reject) => server.once('error', reject).listen(this.port, '127.0.0.1', resolve));
         this.port = (server.address() as AddressInfo).port;
         this.server = server;
@@ -45,6 +53,12 @@ export class TcpProxy {
         const closed = new Promise((resolve) => (server ? server.close(resolve) : resolve(undefined)));
         for (const pair of this.pairs) for (const socket of pair) socket.destroy();
         await closed;
+    }
+
+    /** The same, but each attempt to connect is counted, because it is closed only after it was accepted. */
+    refuse(refusing: boolean): void {
+        this.refusing = refusing;
+        if (refusing) for (const pair of this.pairs) for (const socket of pair) socket.destroy();
     }
 
     /** Keeps connections open but passes nothing on, like a server that has stopped answering. */
@@ -63,6 +77,11 @@ export class TcpProxy {
         return new Promise((resolve) => (this.trap = { text, moment, sprung: resolve }));
     }
 
+    /** Holds back `text` on its way to the server, and all that follows on the same connection. Resolves with what lets it go on. */
+    stall(text: string): Promise<() => void> {
+        return new Promise((resolve) => (this.stop = { text, reached: resolve }));
+    }
+
     private join(client: Socket, target: Socket): void {
         const pair = [client, target];
         this.pairs.add(pair);
@@ -77,7 +96,12 @@ export class TcpProxy {
         let silent = false;
         target.on('data', (data) => silent || client.write(data));
         client.on('data', (data) => {
-            const { trap } = this;
+            const { trap, stop } = this;
+            if (stop && data.includes(stop.text)) {
+                this.stop = undefined;
+                client.pause();
+                return stop.reached(() => void (target.write(data), client.resume()));
+            }
             if (!trap || !data.includes(trap.text)) return target.write(data);
             this.trap = undefined;
             const spring = (): void => {

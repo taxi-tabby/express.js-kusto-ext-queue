@@ -25,12 +25,15 @@ interface Parts {
     /** The queues to work on, with their names in the broker. */
     readonly names: ReadonlyMap<string, string>;
     readonly link: Link;
-    readonly open: () => Promise<Opened>;
+    /** Resolves when the broker can be used for the first time, however long that takes. */
+    readonly opened: Promise<Opened>;
     readonly settings: Settings;
     readonly health: Health;
     readonly log: Log;
     readonly run: (job: ActiveJob) => Promise<Verdict>;
     readonly removeExpired: (queue: string) => Promise<void>;
+    /** It needs no connection any more. */
+    readonly ended: () => void;
 }
 
 /** One BullMQ worker for each queue. Translates between them and the runner. */
@@ -75,6 +78,7 @@ export class BullWorking implements Working {
         clearInterval(this.sweeper);
         for (const worker of this.workers) worker.close(true).catch(() => undefined);
         this.connection?.close();
+        this.parts.ended();
     }
 
     /** BullMQ removes old records only when another task of the same queue ends in the same way. */
@@ -108,8 +112,8 @@ export class BullWorking implements Working {
     }
 
     private async connected(): Promise<void> {
-        const { open, link } = this.parts;
-        await open();
+        const { opened, link } = this.parts;
+        await opened;
         while (!this.halted && !(await link.usable())) await pause(TIMING.recordAgainMs);
     }
 
@@ -186,7 +190,7 @@ export class BullWorking implements Working {
             name: job.name,
             data: noData ? null : job.data,
             attempt: job.attemptsMade + 1,
-            putOff: Math.max(0, job.attemptsStarted - job.attemptsMade - job.stalledCounter - 1),
+            unknown: () => this.unknown(job).catch(() => ({ forMs: 0, times: 0 })),
             interrupted: () => this.wasInterrupted(job).catch(() => true),
             results: async () => {
                 if (steps === 0) return { values: {}, failures: {} };
@@ -207,10 +211,25 @@ export class BullWorking implements Working {
     private async wasInterrupted(job: Job): Promise<boolean> {
         if (job.stalledCounter === 0) return false;
         const note = `the process that ran it died or lost the broker (${job.stalledCounter})`;
-        const { logs } = await this.untilAnswered(async () => (await this.queueNamed(job.queueName))!.getJobLogs(job.id!));
-        if (logs.includes(note)) return false;
+        if ((await this.notesOn(job)).includes(note)) return false;
         await this.untilAnswered(() => job.log(note));
         return true;
+    }
+
+    /** The time is noted there as well, because BullMQ counts all starts, also those that `stop()` has taken back. */
+    private async unknown(job: Job): Promise<{ forMs: number; times: number }> {
+        const [before, after] = ['waits for a process that knows it since ', `, attempt ${job.attemptsMade + 1}`];
+        const note = (await this.notesOn(job)).find((line) => line.startsWith(before) && line.endsWith(after));
+        if (!note) await this.untilAnswered(() => job.log(before + new Date().toISOString() + after));
+        return {
+            forMs: note ? Date.now() - Date.parse(note.slice(before.length, -after.length)) : 0,
+            times: job.attemptsStarted - job.attemptsMade - job.stalledCounter - 1,
+        };
+    }
+
+    private async notesOn(job: Job): Promise<string[]> {
+        const { logs } = await this.untilAnswered(async () => (await this.queueNamed(job.queueName))!.getJobLogs(job.id!));
+        return logs;
     }
 
     /**
@@ -261,7 +280,7 @@ export class BullWorking implements Working {
 
     /** By its name in the broker. */
     private async queueNamed(name: string): Promise<Queue | undefined> {
-        const { queues } = await this.parts.open();
+        const { queues } = await this.parts.opened;
         return [...queues.values()].find((queue) => queue.name === name);
     }
 }

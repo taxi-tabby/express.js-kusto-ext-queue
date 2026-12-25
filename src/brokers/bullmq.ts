@@ -22,6 +22,9 @@ import { RedisLink } from './redis';
 /** The pause before a call is repeated. */
 const AGAIN_MS = 50;
 
+/** How many times `TIMING.recordAgainMs` can lie between two tries to reach a broker that has never been there. */
+const MOST_PAUSES = 10;
+
 /** What a broker may take for each step of a big group. PostgreSQL on a small computer needs about half a millisecond. */
 const STEP_MS = 5;
 
@@ -63,8 +66,13 @@ export class BullBroker implements Broker {
     readonly label: string;
     private readonly health: Health;
     private link: Link | undefined;
-    private opening: Promise<Opened> | undefined;
     private opened: Opened | undefined;
+    private readonly whenOpened: Promise<Opened>;
+    private sayOpened!: (opened: Opened) => void;
+    private opening = false;
+    /** Shifts that have not ended, and calls that wait for an answer. */
+    private shifts = 0;
+    private calls = 0;
 
     constructor(
         private readonly broker: BrokerSettings,
@@ -73,10 +81,7 @@ export class BullBroker implements Broker {
     ) {
         this.label = broker.label;
         this.health = new Health(broker.label, log);
-    }
-
-    connect(): void {
-        void this.open();
+        this.whenOpened = new Promise((resolve) => (this.sayOpened = resolve));
     }
 
     async add(job: NewJob): Promise<void> {
@@ -109,7 +114,7 @@ export class BullBroker implements Broker {
             if (found.job.parentKey) return 'step';
             if (found.state === 'started' || isEnd(found.state) !== (which === 'ended')) return false;
             tried = true;
-            return this.removeAs(which, opened, found.job);
+            return this.connection().remove(opened.queues.get(ref.queue)!, storedId(ref), which);
         });
         if (removed === 'step') throw new Error(`[queue] ${title} ${STEP_OF_MORE}`);
         if (removed) this.health.good();
@@ -132,52 +137,77 @@ export class BullBroker implements Broker {
         const { settings, health, log } = this;
         const names = new Map(queues.map((name) => [name, this.fullName(name)]));
         const removeExpired = (queue: string) => this.removeExpired(queue);
-        return new BullWorking({ names, link: this.connection(), open: () => this.open(), settings, health, log, run, removeExpired });
+        const ended = () => void this.shifts--;
+        this.shifts++;
+        void this.open();
+        return new BullWorking({ names, link: this.connection(), opened: this.whenOpened, settings, health, log, run, removeExpired, ended });
     }
 
     stopped(): void {} // the tasks wait in the broker
 
-    /** Resolves when the broker can be used for the first time, however long that takes. */
-    private open(): Promise<Opened> {
-        return (this.opening ??= this.keepOpening());
+    /** At any other time nobody would notice whether there is a connection. */
+    private needed(): boolean {
+        return this.shifts > 0 || this.calls > 0;
     }
 
     private connection(): Link {
         const { broker, health, log } = this;
-        return (this.link ??= broker.kind === 'redis' ? new RedisLink(broker, health, log) : new PostgresLink(broker, health));
+        const lasting = () => this.opened !== undefined && this.needed();
+        return (this.link ??= broker.kind === 'redis' ? new RedisLink(broker, health, log, lasting) : new PostgresLink(broker, health));
+    }
+
+    /** Try to reach the broker for the first time, for as long as somebody needs it. After that the link keeps the connection. */
+    private async open(): Promise<void> {
+        if (this.opened || this.opening) return;
+        this.opening = true;
+        for (let pauses = 1; !this.opened && this.needed(); pauses = Math.min(2 * pauses, MOST_PAUSES)) {
+            try {
+                this.opened = await this.tryToOpen();
+                this.health.good();
+                this.sayOpened(this.opened);
+            } catch (error) {
+                this.health.bad(toError(error));
+                // Rarer and rarer, because the address can be wrong. But whoever waits for an answer does so only for a few seconds.
+                for (let n = 0; n === 0 || (n < pauses && this.shifts > 0 && this.calls === 0); n++) {
+                    await new Promise((resolve) => setTimeout(resolve, TIMING.recordAgainMs).unref());
+                }
+            }
+        }
+        this.opening = false;
     }
 
     /** BullMQ objects that were made without a connection never recover, so they are made after one and thrown away if it fails. */
-    private async keepOpening(): Promise<Opened> {
+    private async tryToOpen(): Promise<Opened> {
         const link = this.connection();
         const { FlowProducer, Queue } = loadBullMQ();
-        for (;;) {
-            try {
-                await link.prepare();
-                const flows = new FlowProducer(link.adding, link.backend) as FlowProducer;
-                const queues = new Map([...this.settings.queues.keys()].map((name) => [name, new Queue(this.fullName(name), link.adding, link.backend) as Queue]));
-                const all: (EventEmitter & Pick<Queue, 'waitUntilReady'>)[] = [flows, ...queues.values()];
-                for (const one of all) one.on('error', () => undefined); // the link has reported it
-                await Promise.all(all.map((one) => one.waitUntilReady()));
-                this.health.good();
-                return (this.opened = { flows, queues });
-            } catch (error) {
-                this.health.bad(toError(error));
-                await new Promise((resolve) => setTimeout(resolve, TIMING.recordAgainMs).unref());
-            }
+        await link.prepare();
+        const flows = new FlowProducer(link.adding, link.backend) as FlowProducer;
+        const queues = new Map([...this.settings.queues.keys()].map((name) => [name, new Queue(this.fullName(name), link.adding, link.backend) as Queue]));
+        const all: (EventEmitter & Pick<Queue, 'waitUntilReady'>)[] = [flows, ...queues.values()];
+        for (const one of all) one.on('error', () => undefined); // the link has reported it
+        await Promise.all(all.map((one) => one.waitUntilReady()));
+        return { flows, queues };
+    }
+
+    private async call<T>(texts: Call, attempt: (opened: Opened) => Promise<T>): Promise<T> {
+        this.calls++;
+        try {
+            return await this.repeat(texts, attempt);
+        } finally {
+            this.calls--;
         }
     }
 
     /** Make a call, and repeat it while the broker is away, for `TIMING.callMs` in all. */
-    private async call<T>({ failed, unknown = failed, taskId, extraMs = 0 }: Call, attempt: (opened: Opened) => Promise<T>): Promise<T> {
+    private async repeat<T>({ failed, unknown = failed, taskId, extraMs = 0 }: Call, attempt: (opened: Opened) => Promise<T>): Promise<T> {
         const link = this.connection();
         const start = performance.now();
         let limitMs: number = TIMING.callMs;
         const left = () => start + limitMs - performance.now();
         let mayHaveWorked = false;
         let last: { reason: string; cause: Error } | undefined;
-        this.connect();
         while (left() > 0) {
+            void this.open();
             if (this.opened && (await within(left(), link.usable()))) {
                 limitMs = TIMING.callMs + extraMs;
                 try {
@@ -220,10 +250,11 @@ export class BullBroker implements Broker {
 
     /** Only one process may do that, or it would remove what another one has just added. */
     private replace(opened: Opened, job: NewJob): Promise<void> {
-        return this.connection().exclusively(`${this.fullName(job.queue)}:${storedId(job)}`, async () => {
+        const link = this.connection();
+        return link.exclusively(`${this.fullName(job.queue)}:${storedId(job)}`, async () => {
             const found = await this.load(opened, job);
             if (found && !found.expired) return;
-            if (found) await this.removeAs('ended', opened, found.job); // BullMQ can have done it in the meantime
+            if (found) await link.remove(opened.queues.get(job.queue)!, storedId(job), 'ended'); // BullMQ can have done it in the meantime
             await this.insert(opened, job);
         });
     }
@@ -240,18 +271,6 @@ export class BullBroker implements Broker {
         } catch (thrown) {
             const { message, cause } = toError(thrown); // that the broker is away has been reported
             if (cause && link.failureOf(cause) === 'refused') this.log.sometimes('Warn', `old records of ${queue}`, HOUR, message);
-        }
-    }
-
-    /** `false` if it was too late: it is running, or it has run since its state was read. */
-    private async removeAs(which: 'waiting' | 'ended', { queues }: Opened, job: Job): Promise<boolean> {
-        const queue = [...queues.values()].find(({ name }) => name === job.queueName)!;
-        try {
-            const [last] = await Promise.all([queue.getJobState(job.id!), job.remove()]);
-            return last === 'unknown' || isEnd(stateOf(last, job)) === (which === 'ended');
-        } catch (error) {
-            if (/is locked/.test((error as Error).message)) return false;
-            throw error;
         }
     }
 

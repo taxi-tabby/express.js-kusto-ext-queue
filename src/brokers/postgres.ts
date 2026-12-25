@@ -24,6 +24,22 @@ const REMOVE_OLD = `
     )
     DELETE FROM job USING old WHERE job.queue = $1 AND job.id = old.id`;
 
+/**
+ * With all that has to end before it, and only if it is in one of the states when that happens. A row that somebody
+ * else holds belongs to a task that is just being started or recorded. So this never waits while it holds others.
+ */
+const REMOVE = `
+    WITH RECURSIVE wanted AS (
+        SELECT queue, id FROM job WHERE queue = $1 AND id = $2
+        UNION ALL
+        SELECT job.queue, job.id FROM wanted JOIN job ON job.parent_queue = wanted.queue AND job.parent_id = wanted.id
+    ), held AS MATERIALIZED (
+        SELECT job.queue, job.id, job.state FROM job JOIN wanted USING (queue, id) FOR UPDATE OF job SKIP LOCKED
+    )
+    SELECT remove($1, $2, true) AS removed
+    WHERE (SELECT count(*) FROM held) = (SELECT count(*) FROM wanted)
+    AND (SELECT state IN ('completed', 'failed') FROM held WHERE queue = $1 AND id = $2) = $3`;
+
 /** One pool for everything, because connections to PostgreSQL are expensive. */
 export class PostgresLink implements Link {
     readonly backend = loadBullMQ().createPostgresBackend;
@@ -96,6 +112,12 @@ export class PostgresLink implements Link {
         const turn = this.replacing.then(() => this.locked(name, work));
         this.replacing = turn.catch(() => undefined);
         return turn;
+    }
+
+    async remove(queue: Queue, id: string, which: 'waiting' | 'ended'): Promise<boolean> {
+        const query = { text: REMOVE, values: [queue.name, id, which === 'ended'], query_timeout: TIMING.silenceMs } as QueryConfig;
+        const { rows } = await this.pool.query<{ removed: number }>(query);
+        return rows.length > 0 && rows[0].removed > 0; // it removes nothing of which a part is running
     }
 
     async removeOld(queue: Queue, ended: 'completed' | 'failed', before: number): Promise<void> {

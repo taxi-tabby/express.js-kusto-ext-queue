@@ -18,9 +18,20 @@ const CLOSED = 'Connection is closed.';
  */
 const TEMPORARY = /(^|-)(READONLY|LOADING|MASTERDOWN|CLUSTERDOWN|TRYAGAIN|BUSY|NOREPLICAS|MISCONF)\b/;
 
+/**
+ * In front of the script with which BullMQ removes a job: only if it is in one of the states, which BullMQ does not check.
+ * What was waiting a moment ago can have ended since, and the other way round.
+ */
+const REMOVE_ONLY = `
+local ended = redis.call('ZSCORE', ARGV[3] .. 'completed', ARGV[1]) or redis.call('ZSCORE', ARGV[3] .. 'failed', ARGV[1])
+if (ended ~= false) ~= (ARGV[4] == 'ended') then
+    return 0
+end
+`;
+
 export class RedisLink implements Link {
     readonly adding: Link['adding'];
-    private readonly adder: Redis;
+    private readonly adder: Redis & { kustoRemove?(...keysAndArguments: (string | number)[]): Promise<number> };
     /** The scripts of BullMQ by their hashes. */
     private readonly scripts = new Map<string, string>();
     /** Copies that BullMQ has made of a connection, until it is known what for. */
@@ -33,17 +44,24 @@ export class RedisLink implements Link {
         private readonly broker: BrokerSettings,
         private readonly health: Health,
         private readonly log: Log,
+        /** Whether to connect again when the connection for adding is lost. */
+        lasting: () => boolean,
     ) {
-        // Rejects at once what was under way when the connection was lost. It is then sent again by whoever still needs it.
-        this.adder = this.connect({ enableOfflineQueue: false, maxRetriesPerRequest: 0 });
+        this.adder = this.connect({
+            lazyConnect: true,
+            // Rejects at once what was under way when the connection was lost. It is then sent again by whoever still needs it.
+            enableOfflineQueue: false,
+            maxRetriesPerRequest: 0,
+            retryStrategy: (times) => (lasting() ? this.pauseMs(times) : null),
+        });
         const { defineCommand } = this.adder;
         this.adder.defineCommand = (name, definition) => {
             this.scripts.set(createHash('sha1').update(definition.lua).digest('hex'), definition.lua);
             defineCommand.call(this.adder, name, definition);
+            if (!name.startsWith('removeJob:')) return;
+            defineCommand.call(this.adder, 'kustoRemove', { numberOfKeys: definition.numberOfKeys, lua: REMOVE_ONLY + definition.lua });
         };
-        // A script that has added its tasks can end. While it waits for an answer, a timer keeps it running.
-        this.adder.on('connect', () => this.adder.stream.unref());
-        this.adder.on('reconnecting', () => (this.adder as unknown as { reconnectTimeout?: NodeJS.Timeout }).reconnectTimeout?.unref());
+        keepRunningForAnswers(this.adder);
         // Without the checks of BullMQ, which write to the console. The workers make them.
         this.adding = { connection: this.adder, skipVersionCheck: true };
     }
@@ -99,6 +117,7 @@ export class RedisLink implements Link {
         const { duplicate } = connection;
         connection.duplicate = (...args) => {
             const copy = duplicate.apply(connection, args);
+            endCleanly(copy);
             this.copies.push(copy);
             return copy;
         };
@@ -106,8 +125,15 @@ export class RedisLink implements Link {
     }
 
     async prepare(): Promise<void> {
-        if (this.adder.status !== 'ready') await new Promise((resolve) => this.adder.once('ready', resolve));
-        const info = await this.adder.info('memory').catch(() => ''); // may be forbidden
+        if (this.adder.status !== 'ready') {
+            await this.adder.connect().catch((error) => {
+                throw this.health.problem ?? error; // it only says that the connection is closed
+            });
+        }
+        const info = await this.adder.info('memory').catch((error) => {
+            if (this.failureOf(error) === 'refused') return ''; // it may be forbidden
+            throw this.health.problem ?? error; // some versions are ready for a moment even if the password is wrong
+        });
         const policy = /^maxmemory_policy:(\S+)/m.exec(info)?.[1];
         if (!policy || policy === 'noeviction') return;
         const message = `${this.broker.label} can drop tasks without a trace: its maxmemory-policy is '${policy}', but has to be 'noeviction'`;
@@ -115,6 +141,7 @@ export class RedisLink implements Link {
     }
 
     async usable(): Promise<boolean> {
+        if (this.adder.status === 'end') this.adder.connect().catch(() => undefined); // it was lost while nobody needed it
         return this.adder.status === 'ready';
     }
 
@@ -146,6 +173,11 @@ export class RedisLink implements Link {
         }
     }
 
+    async remove(queue: Queue, id: string, which: 'waiting' | 'ended'): Promise<boolean> {
+        const keys = [queue.toKey(id), queue.toKey('repeat')];
+        return (await this.adder.kustoRemove!(...keys, id, 1, queue.toKey(''), which)) === 1; // 0: something of it is running
+    }
+
     async removeOld(queue: Queue, ended: 'completed' | 'failed', before: number): Promise<void> {
         // Asked first, because `clean()` adds an event each time, and nothing removes those of a queue without tasks.
         const old = await this.adder.zcount(queue.toKey(ended), 0, before);
@@ -158,13 +190,62 @@ export class RedisLink implements Link {
             keepAlive: 10_000,
             connectTimeout: TIMING.callMs,
             disconnectTimeout: 500, // for a server that does not answer; a process can end only afterwards
-            // The count begins anew with each connection, also if the server then does not accept anything.
-            retryStrategy: (times) => (performance.now() - this.refusedAt < 1000 ? 1000 : Math.min(times * 100, 1000)),
+            retryStrategy: (times) => this.pauseMs(times),
             ...options,
         });
+        endCleanly(redis);
         redis.setMaxListeners(0); // BullMQ adds some for each of its objects
         redis.on('error', (error) => this.health.bad(error));
         redis.on('ready', () => this.health.connected());
         return redis;
     }
+
+    /** Before the next try. The count begins anew with each connection, also if the server then does not accept anything. */
+    private pauseMs(times: number): number {
+        return performance.now() - this.refusedAt < 1000 ? 1000 : Math.min(times * 100, 1000);
+    }
+}
+
+/** What `ioredis` does not show. */
+interface Hidden {
+    reconnectTimeout?: NodeJS.Timeout;
+    socketTimeoutTimer?: NodeJS.Timeout;
+    flushQueue?(error: Error): void;
+}
+
+/** A script that has added its tasks can end, but not before the answer to what it has asked. */
+function keepRunningForAnswers(redis: Redis): void {
+    let asked = 0;
+    const update = () => (asked > 0 ? redis.stream?.ref() : redis.stream?.unref());
+    const { sendCommand } = redis;
+    redis.sendCommand = (command, ...rest) => {
+        if (asked++ === 0) update();
+        const answered = () => {
+            if (--asked === 0) update();
+        };
+        command.promise.then(answered, answered);
+        return sendCommand.call(redis, command, ...rest);
+    };
+    redis.on('connect', update);
+    redis.on('reconnecting', () => (redis as unknown as Hidden).reconnectTimeout?.unref());
+}
+
+/** So that nothing keeps the process running after the end of a connection. */
+function endCleanly(redis: Redis): void {
+    const hidden = redis as unknown as Hidden;
+    const { disconnect } = redis;
+    redis.disconnect = (reconnect) => {
+        if (redis.status === 'end') return; // `ioredis` would wait half a second for the end of what has ended
+        if (redis.status !== 'reconnecting' || reconnect) return disconnect.call(redis, reconnect);
+        // The same, and before version 6.2 it would not tell anybody that this is the end.
+        clearTimeout(hidden.reconnectTimeout);
+        redis.status = 'end';
+        process.nextTick(() => redis.emit('end'));
+        hidden.flushQueue?.(new Error(CLOSED));
+    };
+    // Before version 6 it goes on waiting for data, for as long as `socketTimeout`, and then ends the connection that came next.
+    redis.on('close', () => {
+        clearTimeout(hidden.socketTimeoutTimer);
+        hidden.socketTimeoutTimer = undefined;
+    });
 }

@@ -58,6 +58,22 @@ on('postgres', (broker) => {
         await expect(result.status()).resolves.toMatchObject({ state: 'pending' });
     });
 
+    test('a group is not removed while a worker is just taking one of its steps', async () => {
+        const work = defineTask({ name: 'work', run: (n: number) => n });
+        open([work]);
+        const all = await group([0, 1, 2].map((n) => work.s(n))).delay();
+        await asOwner(async (client) => {
+            await client.query('BEGIN');
+            const take = `UPDATE bullmq.job SET state = 'active', lock_token = 'worker', locked_until_ms = $2 WHERE id = $1`;
+            await client.query(take, [`work/${all.id}.1`, Date.now() + 60_000]);
+            const revoked = all.revoke();
+            await sleep(300);
+            await client.query('COMMIT');
+            await expect(revoked).resolves.toBe(false);
+        });
+        await expect(all.status()).resolves.toMatchObject({ state: 'pending', progress: { done: 0, failed: 0, total: 3 } });
+    });
+
     // BullMQ takes some out of the pool as well, when a worker is made.
     test('a connection that breaks while somebody holds it does not take the process with it', async () => {
         const url = new URL(broker.url);

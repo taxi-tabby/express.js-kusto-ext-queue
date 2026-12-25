@@ -18,7 +18,7 @@ export interface Link {
     readonly adding: Connection;
     /** For as many workers as there are `queues`. The one who has asked for it closes it. */
     openWorking(queues: number): { readonly options: Connection; close(): void };
-    /** Connect, and create the tables where there are any. Can take for ever. */
+    /** Try once to connect, and to create the tables where there are any. */
     prepare(): Promise<void>;
     /** Whether there is a connection. Without one a call could be sent much later, when nobody expects it any more. */
     usable(): Promise<boolean>;
@@ -27,6 +27,11 @@ export interface Link {
     renew(): void;
     /** Run something while no other process does the same. */
     exclusively<T>(name: string, work: () => Promise<T>): Promise<T>;
+    /**
+     * Remove a task and all that has to end before it: as a whole, and only if it still is what it is taken for when
+     * that happens. `false` if not, or if something of it is running.
+     */
+    remove(queue: Queue, id: string, which: 'waiting' | 'ended'): Promise<boolean>;
     /**
      * Remove the records of tasks that ended before a time. The server has to compare it itself: a task that has
      * just been added again has the same id. The results that a step still waits for must stay.

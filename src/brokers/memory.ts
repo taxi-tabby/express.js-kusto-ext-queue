@@ -20,7 +20,6 @@ interface Entry {
     open: number;
     place: 'blocked' | 'delayed' | 'waiting' | 'active' | 'success' | 'failure';
     attempts: number;
-    putOff: number;
     progress: unknown;
     result: string | undefined;
     error: string | null;
@@ -67,10 +66,6 @@ export class MemoryBroker implements Broker {
                 { config, waiting: [], active: 0, startsLeft: 0, periodEnd: 0, timer: undefined },
             ]),
         );
-    }
-
-    connect(): void {
-        // Nothing to connect to.
     }
 
     async add(job: NewJob): Promise<void> {
@@ -149,7 +144,6 @@ export class MemoryBroker implements Broker {
             open: job.before.length,
             place: 'blocked',
             attempts: 0,
-            putOff: 0,
             progress: 0,
             result: undefined,
             error: null,
@@ -223,7 +217,7 @@ export class MemoryBroker implements Broker {
             name: entry.job.name,
             data: JSON.parse(entry.data),
             attempt: entry.attempts,
-            putOff: entry.putOff,
+            unknown: async () => ({ forMs: 0, times: 0 }), // only its own process can add a task
             interrupted: async () => false,
             results: async () => copy(entry.results),
             saveProgress: async (value) => void (entry.progress = value),
@@ -252,7 +246,6 @@ export class MemoryBroker implements Broker {
                 return this.enqueue(entry, 0, true);
             case 'later':
                 entry.attempts--;
-                entry.putOff++;
                 return this.enqueue(entry, verdict.delayMs);
         }
     }

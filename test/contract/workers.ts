@@ -211,4 +211,43 @@ export function workers(broker: TestBroker): void {
         await until(async () => (await extension.status()).default.delayed === 1);
         await expect(result.status()).resolves.toMatchObject({ state: 'pending', attempts: 0 });
     });
+
+    describe('a task that no version knows', () => {
+        const usual = { ...TIMING };
+        afterEach(() => void Object.assign(TIMING, usual));
+
+        test('waits no longer because it has gone back to the queue before', async () => {
+            Object.assign(TIMING, { unknownFirstMs: 300, unknownMostMs: 60_000 });
+            let running = false;
+            const task = named('later', () => 'done');
+            open([task]);
+            const result = await task.delay();
+            for (let n = 0; n < 4; n++) {
+                running = false;
+                const run = () => ((running = true), new Promise(() => undefined));
+                const { extension } = start([named('later', run)]);
+                await until(() => running);
+                await extension.stop(0);
+            }
+            const old = start([named('other', () => null)]);
+            await until(async () => (await old.extension.status()).default.delayed === 1);
+            await old.extension.stop();
+            start([named('later', () => 'done')]);
+            await expect(result.get({ timeout: '3s' })).resolves.toBe('done');
+        });
+
+        test('is given up after a day, and waits for another one if somebody starts it again', async () => {
+            Object.assign(TIMING, { unknownFirstMs: 100, unknownMostMs: 200, unknownInAllMs: 1000 });
+            const task = named('later', () => 'done');
+            open([task]);
+            const result = await task.delay();
+            const { extension } = start([named('other', () => null)]);
+            await expect(result.get(patience)).rejects.toThrow(/ failed: there is no task "later" in any version that is running$/);
+            const { enqueuedAt, finishedAt } = (await result.status())!;
+            expect(finishedAt!.getTime() - enqueuedAt.getTime()).toBeGreaterThanOrEqual(1000);
+            const [queue] = await extension.queues();
+            await (await queue.getJob(`later/${result.id}`))!.retry();
+            await until(async () => (await extension.status()).default.delayed === 1);
+        });
+    });
 }

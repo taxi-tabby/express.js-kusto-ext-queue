@@ -91,7 +91,6 @@ export class App {
         const { broker, workOn } = this.open();
         this.stopping = undefined;
         this.log.write('Info', workOn.length > 0 ? `works on ${workOn.join(', ')}` : 'adds tasks and works on none');
-        broker.connect();
         this.shift = new Shift(broker, workOn, this.settings.tasks, this.log);
     }
 

@@ -25,8 +25,8 @@ export interface ActiveJob {
     readonly data: unknown;
     /** 1 plus the attempts that failed before. */
     readonly attempt: number;
-    /** How often it was put off because no version knew the task. */
-    readonly putOff: number;
+    /** How long ago it first came to a process that did not know the task, and how often it has come to one since. */
+    unknown(): Promise<{ forMs: number; times: number }>;
     /** Whether the process that had started it died, or lost the broker. For each time that happens it says so once. */
     interrupted(): Promise<boolean>;
     results(): Promise<StepResults>;
@@ -89,21 +89,19 @@ export class Runner {
     }
 
     /** During a deployment an old version can get a task that only the new one knows. */
-    private putOff({ id, name, putOff }: ActiveJob): Verdict {
-        let delayMs = TIMING.unknownFirstMs;
-        let waitedMs = 0;
-        for (let i = 0; i < putOff; i++) {
-            waitedMs += delayMs;
-            delayMs = Math.min(delayMs * 2, TIMING.unknownMostMs);
-        }
-        if (waitedMs >= TIMING.unknownInAllMs) {
+    private async putOff(job: ActiveJob): Promise<Verdict> {
+        const { id, name } = job;
+        const { unknownFirstMs, unknownMostMs, unknownInAllMs } = TIMING;
+        const { forMs, times } = await job.unknown();
+        // Not after a time in which no process was running that could have looked at it.
+        if (forMs >= unknownInAllMs && times * unknownMostMs >= unknownInAllMs) {
             const error = new Error(`there is no task "${name}" in any version that is running`);
             this.log.write('Error', `${name} (${id}): given up`, error);
             return { kind: 'failure', error };
         }
         const message = `there is no task "${name}" in this version, so it waits for a process that has it`;
-        this.log.sometimes('Warn', `unknown ${name}`, TIMING.unknownMostMs, message);
-        return { kind: 'later', delayMs };
+        this.log.sometimes('Warn', `unknown ${name}`, unknownMostMs, message);
+        return { kind: 'later', delayMs: Math.min(Math.max(forMs, unknownFirstMs), unknownMostMs) }; // twice as long each time
     }
 }
 

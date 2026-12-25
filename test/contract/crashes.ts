@@ -21,7 +21,7 @@ export function crashes(broker: TestBroker): void {
     afterEach(() => children.forEach((child) => child.kill('SIGKILL')));
 
     /** Starts `child.ts`. */
-    function run(scenario: 'run' | 'die' | 'add' | 'serve', url = broker.url) {
+    function run(scenario: 'run' | 'die' | 'add' | 'look' | 'stop' | 'serve', url = broker.url) {
         const hook = join(__dirname, '../support/typescript.cjs');
         const child = spawn(process.execPath, ['-r', hook, join(__dirname, '../support/child.ts'), scenario, url, namespace()]);
         children.add(child);
@@ -125,6 +125,19 @@ export function crashes(broker: TestBroker): void {
         const { ran, task } = recorder('work');
         start([task]);
         await until(() => ran.length === 1);
+    });
+
+    test('a script that asks a queue of BullMQ gets its answer before it ends', async () => {
+        const script = run('look');
+        await until(() => script.code !== undefined, 20_000);
+        expect(script).toMatchObject({ code: 0, out: expect.stringMatching(/waiting: 1\nwaiting: 1\nwaiting: 1\n$/) });
+    });
+
+    test('nothing holds up a script that has called stop()', async () => {
+        const script = run('stop');
+        await until(() => script.code !== undefined, 20_000);
+        expect(script).toMatchObject({ code: 0, out: expect.stringMatching(/ended \d+ms after stop\(\)\n$/) });
+        expect(Number(/ended (\d+)ms/.exec(script.out)![1])).toBeLessThan(300);
     });
 
     test('a process whose server is closed ends by itself', async () => {
