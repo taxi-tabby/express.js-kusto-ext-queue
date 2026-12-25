@@ -1,7 +1,7 @@
 # Queue 익스텐션 설계
 
 날짜: 2026-12-25
-상태: 승인됨 (2026-12-25), 구현 중. 계획: [2026-12-25-queue.md](../plans/2026-12-25-queue.md)
+상태: 승인됨 (2026-12-25), 구현됨. 구현하며 바뀐 것까지 반영했다. 계획: [2026-12-25-queue.md](../plans/2026-12-25-queue.md)
 
 ## 목적
 
@@ -180,8 +180,8 @@ Redis 7(ioredis 6.2.0 과 Node 24, ioredis 5.11.1 과 Node 20)과 PostgreSQL 16.
 | `broker` 가 없을 때 | `NODE_ENV=production` 이면 부팅을 거절하고, 아니면 메모리로 돌며 로그로 알린다. `'memory'` 라고 직접 적으면 운영에서도 허용 | 환경 변수 하나를 빠뜨려 작업을 잃는 일을 막는다 |
 | 설정 오류와 장애 | 설정 오류(주소 형식, 없는 큐 이름, 빠진 `ioredis`·`pg` 패키지, 메모리 브로커에 일부 큐만 처리하는 `worker`)는 모아서 한 번에 부팅 거절. 작업과 큐의 정의는 파일을 읽을 때, `broker` 와 `worker` 는 `onInit` 에서 검사한다(환경 변수 없이 도는 빌드가 실패하지 않게). 브로커 연결 실패는 로그를 남기고 계속 다시 연결 | 큐가 죽었다고 웹 서버까지 못 뜨면 장애가 커진다 |
 | 브로커가 없을 때 시작 | 연결하고 표를 만드는 데 성공한 뒤에만 BullMQ 객체를 만든다. 준비에 실패한 객체는 버리고 다시 만든다 | DB 없이 만든 객체는 살아나지 않는다 |
-| PostgreSQL | 프로세스마다 풀 하나: 처리하는 큐 수 + 4. 표는 처음 연결할 때 익스텐션이 만든다. 주소에 `pgbouncer=true` 가 있으면 거절하고 직접 연결 주소를 요구 | DB 연결을 아끼고 배포 단계를 늘리지 않는다. 스키마를 만들 권한이 없어도 표가 이미 있으면 그대로 쓴다. 알림(`LISTEN`)은 PgBouncer 의 트랜잭션 풀링에서 동작하지 않는다 |
-| Redis | 넣기와 처리에 연결을 따로 쓴다. 메모리 정책이 `noeviction` 이 아니면 로그로 경고한다 | 캐시로 쓰던 Redis 는 메모리가 차면 작업을 말없이 지운다 |
+| PostgreSQL | 프로세스마다 풀 하나: 처리하는 큐 수 + 4. 표는 처음 연결할 때 익스텐션이 시간 제한 없는 별도의 연결로 만든다(BullMQ 의 새 버전은 고칠 것이 많을 수 있다). 주소에 `pgbouncer=true` 가 있으면 거절하고 직접 연결 주소를 요구 | DB 연결을 아끼고 배포 단계를 늘리지 않는다. 스키마를 만들 권한이 없어도 표가 이미 있으면 그대로 쓴다. 알림(`LISTEN`)은 PgBouncer 의 트랜잭션 풀링에서 동작하지 않는다 |
+| Redis | 넣기와 처리에 연결을 따로 쓴다: 넣는 데 하나, 일하는 동안 하나와 큐마다 하나. 메모리 정책이 `noeviction` 이 아니면 로그로 경고한다 | 캐시로 쓰던 Redis 는 메모리가 차면 작업을 말없이 지운다 |
 | 이름 공간 | `namespace: 'shop'` 이면 큐 이름이 `shop.default` 가 된다. 기본은 없음. 큐와 이름 공간에는 소문자, 숫자, `_`, `-` 만 | 여러 서비스나 스테이징이 한 브로커를 쓰면 나눠야 한다. 두 브로커에서 방법이 같고 대시보드에도 그대로 보인다 |
 
 ### 실행
@@ -189,10 +189,10 @@ Redis 7(ioredis 6.2.0 과 Node 24, ioredis 5.11.1 과 Node 20)과 PostgreSQL 16.
 | 항목 | 결정 | 이유 |
 |---|---|---|
 | 넣기 | 연결이 준비된 것을 확인한 뒤에 넣는다. 도중에 끊기면 같은 id 로 다시 넣고, 모두 합쳐 최대 5초 뒤 오류를 던진다. 보낸 뒤 답을 못 받은 채 끝났으면 들어갔는지 알 수 없다고 적는다 | 요청이 멈추지 않는다. 확인 없이 부르면, 오류를 받은 작업이 연결이 돌아온 뒤 몰래 들어갈 수 있다 |
-| 끝난 작업의 기록 | 연결 오류를 BullMQ 가 알아보는 종류로 바꿔 1초마다 다시 기록하게 한다. Redis 는 읽기 전용으로 바뀐 서버를 만나면 다시 연결해 보낸다(CI 에서 확인) | 그대로 두면 끝난 작업이 실패로 남거나 한 번 더 실행된다 |
+| 끝난 작업의 기록 | 연결 오류를 BullMQ 가 알아보는 종류로 바꿔 1초마다 다시 기록하게 한다. Redis 가 잠시 아무것도 받지 않으면(읽기 전용으로 바뀜, 시작하는 중, 복제본이나 디스크 문제로 쓰기 금지) 다시 연결해 보낸다 | 그대로 두면 끝난 작업이 실패로 남거나 한 번 더 실행된다 |
 | 다시 시도 | 기본 `retries: 0`. 정하면 `retryDelay`(기본 5초)부터 두 배씩, 최대 1시간. 실제 대기는 그 절반에서 전체 사이의 무작위 | 실패한 일을 모르고 반복하지 않는다. Celery 도 기본은 다시 하지 않는다 |
 | `Retry`, `NoRetry` | `Retry` 는 이번 대기 시간만 정하고 `retries` 횟수에 든다. 남은 횟수가 없으면 그대로 실패이고, 로그에 이유를 적는다. `NoRetry` 는 바로 실패로 끝낸다 | 429 의 `Retry-After` 를 따르고, 가망 없는 일은 되풀이하지 않는다 |
-| `once: true` | 한 번 시작한 작업은 다시 실행하지 않는다. 워커가 죽었거나 종료 유예를 넘겼으면 되돌리지 않고 실패로 남기고, 오류에 "끝났는지 알 수 없다"고 적는다. `retries` 와 함께 쓰면 설정 오류 | 결제 승인처럼 두 번 하면 안 되는 일이 있다. `retries: 0` 만으로는 워커가 죽었을 때의 재실행을 막지 못한다 |
+| `once: true` | 한 번 시작한 작업은 다시 실행하지 않는다. 워커가 죽었거나 종료 유예를 넘겼으면 되돌리지 않고 실패로 남기고, 오류에 "끝났는지 알 수 없다"고 적는다. 그 뒤에 대시보드에서 사람이 다시 실행하면 돈다. `retries` 와 함께 쓰면 설정 오류 | 결제 승인처럼 두 번 하면 안 되는 일이 있다. `retries: 0` 만으로는 워커가 죽었을 때의 재실행을 막지 못한다 |
 | 시간 제한 | `timeout` 이 지나면 `signal` 을 abort 하고 5초 안에 스스로 끝나기를 기다린 뒤 실패로 확정한다. 신호를 무시해 남은 함수는 로그로 알린다 | 끝까지 기다리면 멈춘 작업이 자리를 영원히 차지한다 |
 | 시간 제한이 없는 작업 | 기본은 제한 없음. 15분을 넘기면 경고 로그, 그 뒤로 두 배 간격 | 긴 작업을 말없이 끊지도, 멈춘 작업을 조용히 두지도 않는다 |
 | 멈추는 중의 성공 | 유예가 끝나 `signal` 이 abort 된 뒤에 함수가 그냥 돌아오면 성공으로 보지 않고 큐로 돌려보낸다. 다시 실행할 수 없는 `once` 작업만 성공으로 본다 | 반복문을 중간에 끊고 돌아온 것인지 일을 끝낸 것인지 알 수 없다. 덜 된 일을 끝난 것으로 적느니 한 번 더 한다 |
@@ -223,6 +223,7 @@ Redis 7(ioredis 6.2.0 과 Node 24, ioredis 5.11.1 과 Node 20)과 PostgreSQL 16.
 | `chain` 안의 `group` | 맨 앞에만 올 수 있다. 다른 자리면 바로 오류. 중간에 나눠야 하면 작업 안에서 `chord` 를 부른다 | BullMQ 의 작업은 다음 단계를 하나만 가질 수 있다 |
 | id | `chain`, `group`, `chord` 에는 직접 정할 수 없다. 여러 서버에서 한 번만 만들려면 id 를 준 `once` 작업 하나가 안에서 만든다([주기 작업](#주기-작업)) | 단계마다 기록이 지워지는 때가 달라, 같은 id 를 다시 쓰면 어디까지 새로 실행할지 분명하지 않다 |
 | 크기 | 이어지는 단계는 500개, 한 번에 넣는 작업은 모두 합쳐 1만 개까지. 넘으면 바로 오류. 넣는 제한 시간은 5초에 단계마다 5ms 를 더한다 | 전부 한 번에 넣기 때문이다. PostgreSQL 은 개수의 제곱에 비례해 느려진다(2천 개 1초, 1만 개 10초). 더 많으면 작업 안에서 나눠 넣는다 |
+| 빠진 단계 | 앞 단계가 몇 개인지 적어 두고 결과의 수와 비교한다. 모자라면 다시 시도하지 않고 실패로 끝낸다 | 대시보드에서 앞 단계 하나를 지우면 BullMQ 는 그 결과 없이 다음 단계를 실행한다 |
 | 취소 | 통째로만 한다. 한 작업이라도 실행 중이면 아무것도 지우지 않는다. 다음 단계가 있는 작업 하나만 취소하거나 기록을 지우려 하면 오류 | 앞 단계만 지우면 다음 단계가 그 결과 없이 실행된다 |
 
 ## 공개 API
@@ -270,9 +271,13 @@ Redis 7(ioredis 6.2.0 과 Node 24, ioredis 5.11.1 과 Node 20)과 PostgreSQL 16.
 
 `stop(graceMs?)` 는 schedule 의 `stop()` 과 같은 계약이다. 새 작업을 받지 않고 진행 중인 작업을 기다린다. 유예(`SHUTDOWN_DRAIN_MS`, 없으면 25초)가
 끝나면 `signal` 을 abort 하고 최대 1초 더 기다린 뒤, 남은 작업을 큐로 돌려보낸다. 돌려보낸 작업은 시도 횟수를 쓰지 않고, 줄 맨 앞에서 다른 워커를 기다린다.
-모두 스스로 끝났으면 `true`. 브로커가 응답하지 않아도 유예 + 3초 안에 반드시 끝난다(그때 남은 작업은 잠금이 풀린 뒤 다시 실행된다).
+모두 스스로 끝났으면 `true`. 두 번째로 부르면 같은 답을 받고, 유예가 더 짧으면 그만큼 앞당겨진다. 브로커가 응답하지 않아도 유예 + 3초 안에 반드시 끝난다(그때 남은 작업은 잠금이 풀린 뒤 다시 실행된다).
 
 `stop()` 뒤에도 넣기는 된다. `drain()` 중인 요청이 `delay()` 를 부를 수 있기 때문이다. 메모리 브로커는 돌려보낼 곳이 없으므로 남은 작업 수를 경고로 남긴다.
+
+브로커와의 연결 때문에 프로세스가 끝나지 않는 일은 없게 한다. 넣기만 하는 스크립트는 저절로 끝나고, `stop()` 뒤에는 일하던 연결이 모두 닫힌다.
+`stop()` 없이 `server.close()` 만 불러도 실행 중인 작업이 끝나는 대로 닫는다. 서버 없이 `start()` 를 직접 부른 프로세스는 `stop()` 까지 살아 있다
+(일만 하는 프로세스. 메모리 브로커는 예외로, 붙잡지 않는다).
 
 README 에는 익스텐션을 함께 쓰는 종료 함수 하나를 싣는다. 쓰지 않는 익스텐션의 줄은 지운다.
 
@@ -292,32 +297,39 @@ id 를 예정 시각으로 정하면 서버가 몇 대든 한 번만 들어간�
 
 ```ts
 export default defineJob({
-    name: 'monthly-report',
-    cron: '0 3 1 * *',
-    run: ({ scheduledAt }) => startReport.applyAsync({ month: lastMonth(scheduledAt) }, { id: scheduledAt.toISOString() }),
+    name: 'daily-report',
+    cron: '0 3 * * *',
+    timeout: '1m',
+    async run({ scheduledAt }) {
+        const time = scheduledAt.toISOString();
+        await startReport.applyAsync({ time }, { id: time });
+    },
 });
 
 // 여러 단계로 된 일은 once 작업 하나가 시작한다. 두 번 만들어지지 않는다.
 export const startReport = defineTask({
     name: 'report.start',
     once: true,
-    async run({ month }: { month: string }) {
-        await chord(pagesOf(month).map((page) => renderPage.s({ page })), mergeReport.s({ month })).delay();
+    async run({ time }: { time: string }) {
+        const pages = [1, 2, 3];
+        await chord(pages.map((page) => renderPage.s({ time, page })), mergePages.s({ time })).delay();
     },
 });
 ```
 
 ## 구성
 
-- `types.ts` — 코어 계약 사본과 공개 타입
-- `defineTask.ts` — 작업 객체와 데이터·결과의 타입 검사
+- `types.ts` — 코어 계약 사본과 공개 타입. `errors.ts` — `Retry`, `NoRetry`, `ResultError`, `BrokerError`
+- `defineTask.ts` — 작업 객체와 데이터·결과의 타입 검사. `result.ts` — `delay()` 가 돌려주는 객체
 - `canvas.ts` — `chain`, `group`, `chord` 를 브로커와 무관한 트리 구조로 바꾼다(마지막 단계가 뿌리)
 - `definition.ts` — 설정 검증. 모든 문제를 모아 한 번에 보고
-- `runner.ts` — 시도 한 번: 시간 제한, 중단, 결과 판정(성공·다시·실패·되돌리기), 로그. 두 브로커가 함께 쓴다
-- `brokers/bullmq.ts`, `brokers/memory.ts` — 같은 인터페이스: 연결, 넣기(트리째), 조회, 취소, 지우기, 개수, 처리 시작과 정지
-- `brokers/connection.ts` — 주소로 Redis 와 PostgreSQL 을 고르고 `ioredis` 나 `pg` 를 그때 불러온다. 준비될 때까지 다시 연결하고, 연결 오류의 종류를 바꾼다
-- `queueExtension.ts` — `queue()`, 서버의 listen 과 close 따라가기, `stop()`, `status()`
-- `errors.ts` — `Retry`, `NoRetry`, 시간 초과와 연결 오류
+- `queueExtension.ts` — `queue()`. `server.ts` — 서버의 listen 과 close 따라가기
+- `app.ts` — 작업과 브로커를 잇는다: 넣기, 조회, 취소. `shift.ts` — 시작에서 `stop()` 까지의 한 차례
+- `runner.ts` — 시도 한 번: 시간 제한, 중단, 결과 판정(성공·다시·실패·되돌리기), 로그. 모든 브로커가 함께 쓴다
+- `brokers/broker.ts` — 브로커의 인터페이스: 연결, 넣기(트리째), 조회, 취소, 지우기, 개수, 처리 시작과 정지. `brokers/memory.ts` — 메모리
+- `brokers/bullmq.ts`, `brokers/bullWorking.ts` — BullMQ 로 넣고 묻는 쪽과 처리하는 쪽. Redis 와 PostgreSQL 이 다른 것은 `brokers/link.ts` 의 인터페이스 뒤,
+  `brokers/redis.ts` 와 `brokers/postgres.ts` 에 있다. `brokers/drivers.ts` — `bullmq`, `ioredis`, `pg` 를 쓸 때 불러온다
+- 나머지는 작은 도구: `duration`, `json`, `log`, `thrown`, `timing`, `wait`
 
 패키지: `@expressjs-kusto/queue`, 저장소 `taxi-tabby/express.js-kusto-ext-queue`(공개), MIT, Node 20 이상, CommonJS.
 의존성은 `bullmq ^6.9.1`, 선택 peer 는 `ioredis ^5 || ^6` 과 `pg ^8`. 나머지 틀(jest, CI, 스크립트)은 다른 익스텐션과 같다.
@@ -325,9 +337,10 @@ export const startReport = defineTask({
 
 ## 테스트
 
-- 브로커 계약 테스트 하나를 메모리, Redis 7, PostgreSQL 16 에 똑같이 돌린다. 저장소의 CI(Linux, Node 20·22·24·26)가 실제 서버로 돌린다.
+- 브로커 계약 테스트 하나를 메모리, Redis, PostgreSQL 에 똑같이 돌린다. 저장소의 CI(Linux)가 실제 서버로 돌린다. Node 버전마다 서버가 다르다:
+  Node 20 은 Redis 6.2 와 PostgreSQL 14, 22 는 7 과 16, 24 는 8 과 18, 26 은 Valkey 8 과 17. PostgreSQL 13 과 15 는 한 번 돌려 보았다.
 - 장애: 워커 프로세스 강제 종료, 브로커가 처음부터 없을 때와 도중에 꺼졌다 켜질 때, 넣는 순간과 완료를 기록하는 순간의 연결 끊김,
-  Redis 가 읽기 전용으로 바뀔 때, 오류를 받은 작업이 나중에 몰래 들어가지 않는지.
+  Redis 가 여러 이유로 쓰기를 거절할 때, 오류를 받은 작업이 나중에 몰래 들어가지 않는지, 열린 채 남는 연결이 없는지.
 - 코어 0.2.12 의 임시 사본에서 개발 모드, Docker 이미지, 웹과 워커를 나눈 실행, 작업 도중 SIGTERM, 데이터베이스 없는 서비스, 다른 다섯 익스텐션과 함께.
 - README 의 예제는 모두 실제로 돌린다. bull-board 와 schedule 예제 포함.
 
@@ -340,11 +353,15 @@ export const startReport = defineTask({
 
 시험하면서 알게 된 BullMQ 6.9.1 의 사용법이다. 시험 코드는 남기지 않으므로 여기에 적는다.
 
-- **풀:** `options: '-c search_path=bullmq'`, `connectionTimeoutMillis: 5000`, `setMaxListeners(0)`(큐가 많으면 경고가 뜬다). 표는 `runMigrations(client, 'bullmq')`.
-- **연결 오류:** 풀의 `query` 만 감싼다. `pg` 의 `DatabaseError` 이고 SQLSTATE 가 08, 40, 53, 57, 58 로 시작하지 않으며 25006 도 아니면 그대로 던지고,
+- **풀:** `options: '-c search_path=bullmq'`, `connectionTimeoutMillis: 5000`. 표는 `runMigrations(client, 'bullmq')`.
+  BullMQ 의 객체는 저마다 풀에 듣는 함수를 더하고 닫혀도 지우지 않는다. 그래서 풀을 `Proxy` 로 감싸 넘기고, 듣는 일은 익스텐션이 한 번만 한다.
+- **연결 오류:** 풀의 `query` 도 거기서 바꾼다. `pg` 의 `DatabaseError` 이고 SQLSTATE 가 08, 40, 53, 57, 58 로 시작하지 않으며 25006 도 아니면 그대로 던지고,
   나머지는 모두 `new ConnectionClosedError(메시지, 원인)` 으로 바꾼다. 워커에는 `runRetryDelay: 1000`.
 - **Redis:** 넣는 연결은 `enableOfflineQueue: false`, `maxRetriesPerRequest: 0`(끊기면 기다리던 명령이 바로 오류가 된다). 처리하는 연결은 `maxRetriesPerRequest: null`.
-  둘 다 `reconnectOnError` 에서 `READONLY` 오류면 2 를 돌려준다(다시 연결하고 그 명령을 다시 보낸다). 넣는 쪽 객체에 `skipVersionCheck: true` 를 주면 콘솔 경고가 사라진다.
+  처리하는 쪽은 `reconnectOnError` 에서 지나갈 거절(`READONLY`, `LOADING`, `MASTERDOWN`, `NOREPLICAS`, `MISCONF` 등)이면 2 를 돌려준다(다시 연결하고 그 명령을 다시 보낸다).
+  넣는 쪽은 다음 시도 전에 스스로 다시 연결한다. 넣는 쪽 객체에 `skipVersionCheck: true` 를 주면 콘솔 경고가 사라진다.
+- **Redis 의 닫기:** 워커가 멈추면 BullMQ 는 작업을 기다리던 연결을 닫은 뒤에 다시 열 때가 있고, 그것은 아무도 닫지 않는다. 그래서 닫힌 워커의 연결은 다시 연결하지 못하게 한다.
+  응답이 없는 서버에는 `disconnectTimeout`(500ms) 만큼만 기다린다. 프로세스는 그 뒤에야 끝날 수 있다.
 - **되돌리기:** `await job.moveToWait(token); await job.changePriority({ priority: 0, lifo: true }); throw new WaitingError();`
 - **모르는 작업:** `await job.moveToDelayed(시각, token); throw new DelayedError();` 시도 횟수는 그대로고 `attemptsStarted` 만 는다.
 - **멈추기:** `worker.close()` 를 부르지 않는다. 닫히기 시작한 워커는 기록에 실패해도 다시 하지 않고, 연결 오류를 작업의 실패로 적는다.
@@ -353,12 +370,14 @@ export const startReport = defineTask({
 - **조용한 재시도:** 기록하다 만난 연결 오류를 BullMQ 는 `error` 이벤트 없이 되풀이한다. 그래서 풀과 연결에서 직접 듣고 로그로 알린다.
 - **워커의 주 반복:** `autorun: false` 로 만들어 `run()` 을 기다린다. 멈추지 않았는데 끝나거나 거절되면 그 워커는 죽은 것이므로 새로 만든다.
 - **실행하지 않고 실패하는 작업:** `job.deferredFailure` 에 이유가 있다(`child … failed`, `job stalled more than allowable limit`). `processJob` 전에 바꾸면 바꾼 글이 저장된다.
-- **묶음을 Redis 에 넣기:** `FlowProducer.add` 는 MULTI 의 답 가운데 맨 앞(뿌리) 것만 본다. 메모리가 도중에 차면 일부가 빠진 채 성공으로 돌아오므로 `getBackend().addFlow` 를 감싸 모두 확인한다. PostgreSQL 은 함수 하나라서 전부 들어가거나 하나도 들어가지 않는다.
+- **묶음을 Redis 에 넣기:** `FlowProducer.add` 는 MULTI 의 답 가운데 맨 앞(뿌리) 것만 본다. 서버가 잊은 스크립트(`SCRIPT FLUSH`, 다른 서버로 바뀜, 7.4 부터는 다른 것에 밀려남)가 하나라도 있으면
+  그 단계만 빠진 채 성공으로 돌아온다. 그래서 묶음을 넣기 전에 `SCRIPT EXISTS` 로 물어 없는 것을 올리고, 답을 모두 확인한다. PostgreSQL 은 함수 하나라서 전부 들어가거나 하나도 들어가지 않는다.
 - **앞 단계의 결과:** 끝날 때 다음 단계 쪽에 따로 저장된다. 앞 단계의 기록이 `removeOnComplete` 의 기간이 지나 지워져도 남는다.
-- **데이터가 없는 작업:** PostgreSQL 은 `null` 을 `{}` 로 돌려준다. 작업의 옵션에 표시(`kusto`)를 함께 저장한다. 앞 단계가 없다는 표시도 넣어 결과를 묻지 않는다(작은 작업이 2,500개/초에서 3,200개/초).
+- **데이터가 없는 작업:** PostgreSQL 은 `null` 을 `{}` 로 돌려준다. 작업의 옵션에 표시(`kusto`)를 함께 저장한다. 앞 단계의 수도 넣어, 빠진 것이 있는지 알고, 없으면 결과를 묻지 않는다(작은 작업이 2,500개/초에서 3,200개/초).
+- **중단된 `once`:** `stalledCounter` 는 대시보드에서 다시 실행해도 줄지 않는다. 그래서 중단될 때마다 그 수를 작업의 로그에 적고, 적힌 수면 사람이 다시 실행한 것으로 본다. 로그는 두 브로커에서 모두 남는다(실패 기록은 PostgreSQL 이 지운다).
 - **대기 시간과 횟수:** 던지기 직전에 `job.opts.attempts = job.attemptsMade + 2`, `job.opts.backoff = { type: 'fixed', delay }` 로 바꾸면 그대로 따른다. 저장되지는 않는다. 끝내려면 `UnrecoverableError` 를 던진다.
 - **이어 실행:** `FlowProducer.add` 하나로 넣는다. 단계에는 `failParentOnFailure`, `group` 의 작업에는 `ignoreDependencyOnFailure` 를 준다.
-  순서는 id 끝의 번호로 맞춘다. 결과는 `getChildrenValues()`, 실패는 `getIgnoredChildrenFailures()`, 개수는 `getDependenciesCount()`.
+  앞 단계의 id 는 `<id>.p1`, `.p2`, …, 묶음의 작업은 `<id>.0`, `.1`, … 이고 순서는 이 번호로 맞춘다. 결과는 `getChildrenValues()`, 실패는 `getIgnoredChildrenFailures()`, 개수는 `getDependenciesCount()`.
 - **실패의 근원:** 이어 실행이 실패하면 `failedReason` 이 `child <큐>:<id> failed` 다. 이 모양이 아닌 이유가 나올 때까지 따라간다.
 - **타입:** 아래처럼 하면 이유가 적힌 컴파일 오류가 난다. `any` 와 `unknown` 은 통과시키고 실행 중에 검사한다.
 
