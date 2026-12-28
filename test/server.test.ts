@@ -77,6 +77,19 @@ describe.each([
         await done;
     });
 
+    test('onShutdown reports a task that a request still running has added to the memory broker', async () => {
+        const { extension, task, log, listen } = await boot(expressPackage);
+        await listen();
+        let drain!: (all: boolean) => void;
+        const drained = new Promise<boolean>((resolve) => (drain = resolve));
+        const done = extension.onShutdown!({ graceMs: 5000, drained, log });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await task.delay('late');
+        drain(true);
+        await done;
+        expect(log.at('Warn').join()).toMatch(/will be lost/);
+    });
+
     test('works on tasks while the server is listening, also on those that were added before', async () => {
         const { app, task, ran, works } = await boot(expressPackage);
         await task.delay('early');

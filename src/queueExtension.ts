@@ -35,8 +35,8 @@ export function queue(options: QueueOptions): QueueExtension {
             app.open();
             whileListening(server, app);
         },
-        async onShutdown({ graceMs }) {
-            await app.stop(graceMs);
+        async onShutdown({ graceMs, drained }) {
+            await app.stop(graceMs, drained);
         },
         start: () => app.start(),
         stop: (grace) => app.stop(grace),
