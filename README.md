@@ -97,23 +97,14 @@ export default router.build();
 
 ### 5. Wait for running tasks when the server stops
 
-The framework installs no signal handlers. Add this to the end of `src/index.ts`:
+With core 0.7.0 or later there is nothing to add if your `src/index.ts` calls `app.shutdown()` when it gets a stop signal, as
+in every project created since then. It waits for your tasks, together with the running requests and all other extensions, and
+disconnects the database last. In development (`NODE_ENV=development`) that file ends at once instead.
 
-```typescript
-async function shutdown(): Promise<void> {
-    // Imported here and not at the top, so that `.env` has been loaded before the file is evaluated.
-    const { default: tasks } = await import('./app/extensions/queue');
-    await Promise.all([tasks.stop(), app.drain()]);
-    await app.stop();
-    process.exit(0);
-}
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
-```
+If `src/index.ts` was made by an older version, replace its shutdown function, or add
+[the current one](https://github.com/taxi-tabby/express.js-kusto/blob/main/docs/01-core-architecture.md#서버-수명-keep-alive-와-종료-드레인).
 
-Have only one such function. If your project already handles `SIGTERM`, change that code instead of adding this. If you
-use `@expressjs-kusto/schedule` or `@expressjs-kusto/socket`, take
-[the function for all of them](#with-other-extensions).
+With core 0.6 or earlier see [Older cores](#older-cores).
 
 Without this no task is lost either, but one that was running starts again from the beginning, up to 45 seconds later.
 
@@ -478,11 +469,12 @@ than the grace.
 Tasks can still be added after `stop()`, by the requests that `app.drain()` waits for. `tasks.start()` goes on with the
 work.
 
-### With other extensions
+### Older cores
 
-This function also waits for the jobs of
-[`@expressjs-kusto/schedule`](https://github.com/taxi-tabby/express.js-kusto-ext-schedule) and the clients of
-[`@expressjs-kusto/socket`](https://github.com/taxi-tabby/express.js-kusto-ext-socket). Leave out what you do not use:
+Core 0.6 and earlier installs no signal handlers and has no `app.shutdown()`. Add this to the end of `src/index.ts`. It also
+waits for the jobs of [`@expressjs-kusto/schedule`](https://github.com/taxi-tabby/express.js-kusto-ext-schedule) and the
+clients of [`@expressjs-kusto/socket`](https://github.com/taxi-tabby/express.js-kusto-ext-socket). Leave out what you do not
+use, and have only one such function: if there are two, the faster one ends the process while the other still waits.
 
 ```typescript
 async function shutdown(): Promise<void> {

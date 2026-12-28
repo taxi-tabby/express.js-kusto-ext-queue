@@ -62,6 +62,21 @@ describe.each([
     ['Express 5', 'express'],
     ['Express 4', 'express4'],
 ])('%s', (_label, expressPackage) => {
+    test('onShutdown waits for a running task and takes no more', async () => {
+        const running = gate();
+        const { extension, task, ran, log, listen, works } = await boot(expressPackage, () => running.opened);
+        await listen();
+        await task.delay('long');
+        await until(() => ran.length > 0);
+        let ended = false;
+        const context = { graceMs: 5000, drained: Promise.resolve(true), log };
+        const done = Promise.resolve(extension.onShutdown!(context)).then(() => (ended = true));
+        expect(await works()).toBe(false);
+        expect(ended).toBe(false);
+        running.open();
+        await done;
+    });
+
     test('works on tasks while the server is listening, also on those that were added before', async () => {
         const { app, task, ran, works } = await boot(expressPackage);
         await task.delay('early');

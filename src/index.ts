@@ -9,6 +9,7 @@ export type {
     KustoExtension,
     KustoExtensionBuildContext,
     KustoExtensionInitContext,
+    KustoExtensionShutdownContext,
     KustoLog,
     KustoRouterContext,
     QueueCounts,
