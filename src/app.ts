@@ -127,11 +127,14 @@ export class App {
         this.log.write('Info', `takes no more tasks${running && `, still running: ${running}`}`);
     }
 
-    /** Every call until the next `start()` gets the same answer, but a later one can shorten the time. */
-    stop(grace?: Duration): Promise<boolean> {
+    /**
+     * Every call until the next `start()` gets the same answer, but a later one can shorten the time.
+     * Tasks can be added until `drained`, so what is left is counted after it.
+     */
+    stop(grace?: Duration, drained?: Promise<unknown>): Promise<boolean> {
         this.halt();
         const ended = this.end(this.readGrace(grace));
-        return (this.stopping ??= ended.finally(() => this.opened?.broker.stopped()));
+        return (this.stopping ??= ended.finally(() => drained).finally(() => this.opened?.broker.stopped()));
     }
 
     /** Never throws, because then nothing would stop. */

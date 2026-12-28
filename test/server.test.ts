@@ -62,6 +62,34 @@ describe.each([
     ['Express 5', 'express'],
     ['Express 4', 'express4'],
 ])('%s', (_label, expressPackage) => {
+    test('onShutdown waits for a running task and takes no more', async () => {
+        const running = gate();
+        const { extension, task, ran, log, listen, works } = await boot(expressPackage, () => running.opened);
+        await listen();
+        await task.delay('long');
+        await until(() => ran.length > 0);
+        let ended = false;
+        const context = { graceMs: 5000, drained: Promise.resolve(true), log };
+        const done = Promise.resolve(extension.onShutdown!(context)).then(() => (ended = true));
+        expect(await works()).toBe(false);
+        expect(ended).toBe(false);
+        running.open();
+        await done;
+    });
+
+    test('onShutdown reports a task that a request still running has added to the memory broker', async () => {
+        const { extension, task, log, listen } = await boot(expressPackage);
+        await listen();
+        let drain!: (all: boolean) => void;
+        const drained = new Promise<boolean>((resolve) => (drain = resolve));
+        const done = extension.onShutdown!({ graceMs: 5000, drained, log });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await task.delay('late');
+        drain(true);
+        await done;
+        expect(log.at('Warn').join()).toMatch(/will be lost/);
+    });
+
     test('works on tasks while the server is listening, also on those that were added before', async () => {
         const { app, task, ran, works } = await boot(expressPackage);
         await task.delay('early');
