@@ -462,8 +462,10 @@ of the queue, for another process, and the attempt does not count. That goes for
 because nobody can tell whether it has finished its work or broken it off.
 
 The grace is `SHUTDOWN_DRAIN_MS`, or 25 seconds, the same as for `app.drain()`, and the two wait at the same time.
-`tasks.stop('5s')` gives another one. Keep it a few seconds below what your platform allows between SIGTERM and SIGKILL:
-Kubernetes waits 30 seconds, but `docker stop` only 10. If the broker is away, `stop()` takes up to three seconds longer
+`tasks.stop('5s')` gives another one. Up to 13 seconds can
+follow it with `app.shutdown()`, for the extensions, the database and the logs. Keep the sum below what your platform
+allows between SIGTERM and SIGKILL: Kubernetes waits 30 seconds, so `SHUTDOWN_DRAIN_MS=15000` fits, but `docker stop`
+only 10. If the broker is away, `stop()` takes up to three seconds longer
 than the grace.
 
 Tasks can still be added after `stop()`, by the requests that `app.drain()` waits for. `tasks.start()` goes on with the
